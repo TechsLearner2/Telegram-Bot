@@ -4,12 +4,13 @@ from __future__ import annotations
 import logging
 import time
 
-from telegram import BotCommand
+from telegram import BotCommand, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -17,7 +18,7 @@ from . import __version__
 from .ai import AIClient
 from .config import settings
 from .deps import Services, set_services
-from .handlers import admin, chat, commands, images, speech, voice
+from .handlers import admin, auth, chat, commands, images, speech, voice
 from .storage import Database
 
 log = logging.getLogger("telegram-ai-bot")
@@ -62,6 +63,9 @@ def build_application() -> Application:
         .build()
     )
 
+    # Zero-trust passcode gate (runs BEFORE all commands, buttons, media & chat)
+    application.add_handler(TypeHandler(Update, auth.gate), group=-1)
+
     # Commands
     application.add_handler(CommandHandler("start", commands.start))
     application.add_handler(CommandHandler("help", commands.help_command))
@@ -72,6 +76,14 @@ def build_application() -> Application:
     application.add_handler(CommandHandler("forget", commands.forget_summary))
     application.add_handler(CommandHandler("voice", speech.voice_mode_command))
     application.add_handler(CommandHandler("image", images.image_command))
+    application.add_handler(CommandHandler(["unlock", "pass", "passcode", "login"], auth.unlock_command))
+    application.add_handler(CommandHandler("lockstatus", auth.lock_status))
+    application.add_handler(CommandHandler("setpasscode", auth.set_passcode))
+    application.add_handler(CommandHandler("allow", auth.allow_command))
+    application.add_handler(CommandHandler("revoke", auth.revoke_command))
+    application.add_handler(CommandHandler("ban", auth.ban_command))
+    application.add_handler(CommandHandler("unban", auth.unban_command))
+    application.add_handler(CommandHandler("breaches", auth.breaches_command))
     application.add_handler(CommandHandler("stats", admin.stats))
     application.add_handler(CommandHandler("diag", admin.diag))
     application.add_handler(CommandHandler("broadcast", admin.broadcast))

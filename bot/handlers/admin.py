@@ -11,13 +11,14 @@ from telegram.ext import ContextTypes
 from .. import __version__
 from ..deps import get_services
 from ..util import reply
+from .auth import is_owner
 
 log = logging.getLogger(__name__)
 
 
 def _is_admin(update: Update) -> bool:
     user = update.effective_user
-    return bool(user) and user.id in get_services().settings.admin_ids
+    return bool(user) and is_owner(get_services(), user.id)
 
 
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
