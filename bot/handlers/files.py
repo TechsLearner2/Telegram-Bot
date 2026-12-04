@@ -20,7 +20,7 @@ from ..workspace import Workspace
 log = logging.getLogger(__name__)
 
 TELEGRAM_BOT_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # 20 MB Telegram Bot API cap
-INLINE_PREVIEW_CHARS = 18_000
+INLINE_PREVIEW_CHARS = 9_000
 BINARY_SIDECAR_EXTS = {
     ".pdf", ".docx", ".xlsx", ".xlsm", ".pptx", ".zip", ".tar", ".tgz", ".gz", ".db", ".sqlite", ".sqlite3", ".ipynb"
 }

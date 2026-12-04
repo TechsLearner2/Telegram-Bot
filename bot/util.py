@@ -92,10 +92,20 @@ def user_label(update: Update) -> str:
 async def photo_data_url(
     message: Message, bot, max_bytes: int = 4_500_000
 ) -> str | None:
-    """Download the best-resolution photo on `message` as a vision data URL."""
+    """Download an optimal-resolution photo on `message` as a vision data URL.
+
+    Picks the largest photo under 900 KB when available (~1280px in Telegram)
+    so base64 Vision requests travel fast over tunnels without hitting TPM caps.
+    """
     if not message.photo:
         return None
-    tg_file = await bot.get_file(message.photo[-1].file_id)
+    chosen = message.photo[-1]
+    for candidate in reversed(message.photo):
+        fsize = getattr(candidate, "file_size", None) or 0
+        if 0 < fsize <= 900_000:
+            chosen = candidate
+            break
+    tg_file = await bot.get_file(chosen.file_id)
     raw = bytes(await tg_file.download_as_bytearray())
     if len(raw) > max_bytes:
         return None
