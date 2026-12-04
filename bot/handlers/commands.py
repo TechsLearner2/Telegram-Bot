@@ -45,10 +45,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"Good day, {title}. *{services.settings.bot_name}* at your service — "
         "at least, a considerably more compact edition of it.\n\n"
         "I can assist with the following:\n\n"
-        "💬 *Conversation* — ask me anything; I retain full context of our discourse.\n"
-        "🖼 *Imagery* — /image `description`, or forward a photo with a caption.\n"
+        "💬 *Conversation & Web* — ask anything; live web search & Python execution built in.\n"
+        "📄 *Any File* — drop PDFs, Word, Excel, PowerPoint, ZIPs, CSV, HTML, or code files.\n"
+        "📸 *Vision* — send a photo of questions/notes/code to read & solve, or /image to paint.\n"
         "🎤 *Voice* — send a voice note; I shall transcribe and answer.\n"
-        "🔊 *Speech* — tap *Speak* under any reply, or /voice for spoken answers always.\n\n"
+        "📤 *Create & Send* — ask me to generate `.pdf`, `.docx`, `.xlsx`, charts, or code files!\n\n"
         "How may I be of service?",
     )
     message = update.effective_message
@@ -68,20 +69,22 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 HELP_TEXT = (
     "*System capabilities*\n"
-    "• Send any text — queries, drafting, analysis, code…\n"
-    "• Send a *voice note* — transcription and reply included\n"
-    "• Send a *photo with a caption* — I generate imagery from it\n"
-    "• *Reply* to any message and I shall factor it into my response\n\n"
+    "• *Read any file* — drop `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.zip`, `.csv`, `.html`, `.ipynb`, `.db`, or any code/text file\n"
+    "• *Snap & solve* — send a *photo* (with or without a caption) and I'll read & solve it\n"
+    "• *Create & send files* — ask for a `.pdf`, `.docx`, `.xlsx`, Python plot/chart, or code file\n"
+    "• *Live web & Python* — built-in web search, webpage/PDF link reader, and Python sandbox\n"
+    "• *Voice notes* — send audio/voice notes for instant transcription & reply\n\n"
     "*Commands*\n"
     "/start — boot sequence\n"
     "/help — this briefing\n"
+    "/files — list uploaded & workspace files\n"
     "/newchat — fresh session, memory purged\n"
-    "/voice — toggle spoken replies (auto-voice)\n"
     "/image _prompt_ — generate imagery\n"
+    "/voice — toggle spoken replies\n"
     "/status — system diagnostics\n"
     "/memory — what I remember about you\n"
-    "/id — your Telegram user ID\n\n"
-    "_Tap 🔊 Speak beneath any of my replies to hear it aloud._"
+    "/lockstatus — security & passcode status\n"
+    "/id — your Telegram user ID"
 )
 
 

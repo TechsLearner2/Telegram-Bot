@@ -1,8 +1,6 @@
-"""LLM tool-calling: real actions the assistant can take.
-
-The model sees these tools as OpenAI function schemas and decides when to call
-them. All implementations are sandboxed to the bot process: no shell, no file
-system access outside the project, no arbitrary code execution.
+"""Agent-grade LLM tool-calling: web search, webpage & PDF URL reader, Python
+sandbox (with chart/file delivery), document generator (.pdf/.docx/.xlsx),
+any-file sender, workspace paging & search, scientific math, weather, reminders.
 """
 from __future__ import annotations
 
@@ -11,18 +9,20 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import math
 import operator
+import os
 import re
+import tempfile
+import urllib.parse
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 import httpx
 
 from .config import Settings
-from pathlib import Path
 
 log = logging.getLogger(__name__)
-
-MAX_ROUNDS = 4  # max tool-call rounds per user message
 
 # ── Tool schemas (OpenAI function-calling format) ─────────
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -36,7 +36,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "timezone": {
                         "type": "string",
-                        "description": "IANA timezone, e.g. Asia/Kuala_Lumpur or Europe/London.",
+                        "description": "IANA timezone, e.g. Asia/Kuala_Lumpur.",
                     }
                 },
                 "required": [],
@@ -48,15 +48,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "calculate",
             "description": (
-                "Evaluate a mathematical expression exactly (arithmetic, percentages, "
-                "powers, parentheses). Use instead of mental math for precise results."
+                "Evaluate scientific/mathematical expressions accurately (supports "
+                "+,-,*,/,**,%, sqrt, sin, cos, tan, asin, acos, atan, log, log10, exp, "
+                "factorial, comb, perm, pi, e)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "expression": {
                         "type": "string",
-                        "description": "Python-style math expression, e.g. (1250 * 1.08) / 3.",
+                        "description": "Math expression, e.g. 'sqrt(2*9.81*15)' or 'comb(10, 3) * 0.4**3 * 0.6**7'.",
                     }
                 },
                 "required": ["expression"],
@@ -68,8 +69,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "web_search",
             "description": (
-                "Search the web for current information (news, prices, facts after "
-                "your training cut-off). Returns titles, URLs and snippets."
+                "Search the live web for current facts, news, syllabus info, docs, "
+                "or references. Works out of the box with no extra API key."
             ),
             "parameters": {
                 "type": "object",
@@ -83,27 +84,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "get_weather",
-            "description": "Get current weather conditions for a city or location.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "location": {
-                        "type": "string",
-                        "description": "City name, e.g. 'Kuala Lumpur' or 'London, UK'.",
-                    }
-                },
-                "required": ["location"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "fetch_webpage",
             "description": (
-                "Fetch a web page and return its readable text. Use after web_search "
-                "to read an article in full, or when the user gives you a URL."
+                "Fetch any http(s) URL (web page, JSON API, plain text, or online PDF) "
+                "and return its readable content."
             ),
             "parameters": {
                 "type": "object",
@@ -117,11 +101,31 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "get_weather",
+            "description": "Get current weather conditions for a city or location.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location": {
+                        "type": "string",
+                        "description": "City name, e.g. 'Petaling Jaya' or 'Kuala Lumpur'.",
+                    }
+                },
+                "required": ["location"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_python",
             "description": (
-                "Execute Python in an isolated sandbox and return stdout. Use for "
-                "calculations over data, parsing, string processing, generating charts "
-                "or files. No network, no inherited secrets; 10s limit. Print your result."
+                "Execute Python 3 in an isolated sandbox and return stdout. "
+                "User's uploaded files are available in './uploads/'. "
+                "Installed libraries include math, statistics, csv, sqlite3, pypdf, "
+                "docx, openpyxl, pptx, bs4, reportlab, and matplotlib. "
+                "Any files saved in the current directory (e.g. plt.savefig('plot.png'), "
+                "'output.csv', 'result.pdf') are automatically sent to the user in Telegram!"
             ),
             "parameters": {
                 "type": "object",
@@ -129,7 +133,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "code": {"type": "string", "description": "Complete Python script to run."},
                     "timeout": {
                         "type": "number",
-                        "description": "Optional seconds (1-30). Default 10.",
+                        "description": "Optional seconds (1-60). Default 20.",
                     },
                 },
                 "required": ["code"],
@@ -141,18 +145,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "create_document",
             "description": (
-                "Create a real document file and send it to the user in chat. "
-                "Use for reports, letters, plans (.docx) and spreadsheets (.xlsx)."
+                "Create a formatted PDF (.pdf), Word (.docx), or Excel (.xlsx) "
+                "document and send it directly to the user in Telegram chat."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "format": {"type": "string", "enum": ["docx", "xlsx"]},
+                    "format": {"type": "string", "enum": ["pdf", "docx", "xlsx"]},
                     "spec": {
                         "type": "object",
                         "description": (
-                            "docx: {title, sections:[{heading, paragraphs:[], bullets:[], table:[[]]}]}. "
-                            "xlsx: {sheets:[{name, headers:[], rows:[[]]}]}."
+                            "pdf/docx: {title, sections:[{heading, paragraphs:[], bullets:[], table:[[]]}]}. "
+                            "xlsx: {title, sheets:[{name, headers:[], rows:[[]]}]}."
                         ),
                     },
                 },
@@ -163,30 +167,29 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "workspace_write",
+            "name": "send_file",
             "description": (
-                "Save a text file in the user's persistent workspace (survives across "
-                "chats). Use to keep notes, drafts, lists or generated content."
+                "Send any file (.py, .html, .md, .txt, .csv, .json, .sql, etc.) "
+                "to the user in Telegram — either from new text `content` or an "
+                "existing `workspace_path`."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Relative path, e.g. notes/todo.md"},
-                    "content": {"type": "string"},
+                    "filename": {
+                        "type": "string",
+                        "description": "File name to deliver, e.g. 'notes.md' or 'index.html'.",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Text/code content to write into the file (omit if sending workspace_path).",
+                    },
+                    "workspace_path": {
+                        "type": "string",
+                        "description": "Existing relative path in workspace (e.g. 'uploads/report.pdf').",
+                    },
                 },
-                "required": ["path", "content"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "workspace_read",
-            "description": "Read a file from the user's persistent workspace.",
-            "parameters": {
-                "type": "object",
-                "properties": {"path": {"type": "string"}},
-                "required": ["path"],
+                "required": ["filename"],
             },
         },
     },
@@ -194,8 +197,71 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "workspace_list",
-            "description": "List all files in the user's persistent workspace.",
+            "description": "List all uploaded and saved files in the user's persistent workspace.",
             "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_read",
+            "description": (
+                "Read text from a file in the user's workspace (works on uploaded PDFs, "
+                "DOCX, XLSX, PPTX, HTML, ZIPs, and code files too!). Pass `offset` to "
+                "page through very large files."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative path, e.g. 'uploads/paper.pdf'."},
+                    "offset": {
+                        "type": "integer",
+                        "description": "Character offset to start reading from (default 0).",
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Max characters to return (default 20000, max 40000).",
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_search",
+            "description": (
+                "Search (case-insensitive keyword or regex) inside an uploaded/saved "
+                "file or across all files in the user's workspace. Ideal for finding "
+                "specific questions, formulas, functions, or sections in large files."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keyword or regex pattern to find."},
+                    "path": {
+                        "type": "string",
+                        "description": "Optional relative file/folder path (empty = search entire workspace).",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_write",
+            "description": "Save or update a text/code file in the user's persistent workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative path, e.g. 'notes/todo.md'."},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
         },
     },
     {
@@ -215,15 +281,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "set_reminder",
             "description": (
-                "Set a reminder. The bot sends a Telegram message after the delay. "
-                "Use when the user says 'remind me…'."
+                "Set a reminder ONLY when the user explicitly asks to be reminded. "
+                "Sends a Telegram message after `minutes`."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "minutes": {
                         "type": "number",
-                        "description": "Delay in minutes from now (e.g. 10).",
+                        "description": "Delay in minutes from now (e.g. 15).",
                     },
                     "text": {"type": "string", "description": "What to remind the user about."},
                 },
@@ -233,7 +299,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
 ]
 
-# ── Safe expression evaluator ────────────────────────────
+# ── Safe scientific expression evaluator ─────────────────
 _BIN_OPS: dict[type, Callable[[Any, Any], Any]] = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -247,14 +313,43 @@ _UNARY_OPS: dict[type, Callable[[Any], Any]] = {
     ast.USub: operator.neg,
     ast.UAdd: operator.pos,
 }
-_MAX_EXPR_LEN = 200
+_MATH_FUNCS: dict[str, Callable[..., Any]] = {
+    "sqrt": math.sqrt,
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "asin": math.asin,
+    "acos": math.acos,
+    "atan": math.atan,
+    "radians": math.radians,
+    "degrees": math.degrees,
+    "log": math.log,
+    "ln": math.log,
+    "log10": math.log10,
+    "log2": math.log2,
+    "exp": math.exp,
+    "abs": abs,
+    "round": round,
+    "floor": math.floor,
+    "ceil": math.ceil,
+    "factorial": math.factorial,
+    "comb": math.comb,
+    "perm": math.perm,
+    "gcd": math.gcd,
+}
+_MATH_CONSTS: dict[str, float] = {
+    "pi": math.pi,
+    "e": math.e,
+    "tau": math.tau,
+}
+_MAX_EXPR_LEN = 300
 _MAX_POW_BASE = 1_000_000
-_MAX_POW_EXP = 100
+_MAX_POW_EXP = 200
 
 
 def safe_calculate(expression: str) -> str:
-    """Evaluate a math expression without arbitrary code execution."""
-    expression = expression.strip()
+    """Evaluate a scientific math expression safely without arbitrary code execution."""
+    expression = expression.strip().replace("^", "**")
     if not expression:
         raise ValueError("Empty expression.")
     if len(expression) > _MAX_EXPR_LEN:
@@ -265,6 +360,8 @@ def safe_calculate(expression: str) -> str:
             return _eval(node.body)
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
             return node.value
+        if isinstance(node, ast.Name) and node.id in _MATH_CONSTS:
+            return _MATH_CONSTS[node.id]
         if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
             left, right = _eval(node.left), _eval(node.right)
             if isinstance(node.op, ast.Pow) and (
@@ -274,7 +371,15 @@ def safe_calculate(expression: str) -> str:
             return _BIN_OPS[type(node.op)](left, right)
         if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
             return _UNARY_OPS[type(node.op)](_eval(node.operand))
-        raise ValueError("Unsupported syntax.")
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in _MATH_FUNCS
+            and not node.keywords
+        ):
+            args = [_eval(a) for a in node.args]
+            return _MATH_FUNCS[node.func.id](*args)
+        raise ValueError("Unsupported syntax (use run_python for complex algebra).")
 
     tree = ast.parse(expression, mode="eval")
     result = _eval(tree)
@@ -283,33 +388,96 @@ def safe_calculate(expression: str) -> str:
     return str(result)
 
 
-# ── Remote lookups ───────────────────────────────────────
+# ── Remote lookups (Tavily + keyless DuckDuckGo + Wikipedia fallback) ──
 async def _web_search(query: str, settings: Settings) -> str:
-    if not settings.tavily_api_key:
-        return (
-            "web_search is not configured (no TAVILY_API_KEY set). "
-            "Tell the user to add a Tavily key to enable web search."
-        )
-    async with httpx.AsyncClient(timeout=25) as client:
-        resp = await client.post(
-            "https://api.tavily.com/search",
-            json={
-                "api_key": settings.tavily_api_key,
-                "query": query,
-                "max_results": 5,
-                "search_depth": "basic",
-            },
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    results = data.get("results") or []
-    if not results:
-        return "No results found."
+    # 1. Paid/configured Tavily lane if present
+    if settings.tavily_api_key:
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                resp = await client.post(
+                    "https://api.tavily.com/search",
+                    json={
+                        "api_key": settings.tavily_api_key,
+                        "query": query,
+                        "max_results": 6,
+                        "search_depth": "basic",
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            results = data.get("results") or []
+            if results:
+                lines = []
+                for item in results[:6]:
+                    snippet = (item.get("content") or "")[:320].replace("\n", " ")
+                    lines.append(f"- {item.get('title', 'Untitled')} — {item.get('url', '')}\n  {snippet}")
+                return "\n".join(lines)
+        except Exception:  # noqa: BLE001
+            log.warning("Tavily failed; falling back to keyless search")
+
+    # 2. Keyless DuckDuckGo HTML search
     lines: list[str] = []
-    for item in results[:5]:
-        snippet = (item.get("content") or "")[:300].replace("\n", " ")
-        lines.append(f"- {item.get('title', 'Untitled')} — {item.get('url', '')}\n  {snippet}")
-    return "\n".join(lines)
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+        )
+    }
+    try:
+        from bs4 import BeautifulSoup
+
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True, headers=headers) as client:
+            resp = await client.post(
+                "https://html.duckduckgo.com/html/",
+                data={"q": query},
+            )
+            if resp.status_code == 200:
+                soup = BeautifulSoup(resp.text, "html.parser")
+                for res in soup.select(".result")[:6]:
+                    a = res.select_one(".result__a")
+                    snip = res.select_one(".result__snippet")
+                    if not a:
+                        continue
+                    title = a.get_text(" ", strip=True)
+                    href = a.get("href", "")
+                    if "uddg=" in href:
+                        parsed = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+                        href = parsed.get("uddg", [href])[0]
+                    snippet = snip.get_text(" ", strip=True) if snip else ""
+                    lines.append(f"- {title} — {href}\n  {snippet[:320]}")
+    except Exception:  # noqa: BLE001
+        log.warning("DuckDuckGo HTML search failed; trying Wikipedia")
+
+    if lines:
+        return "\n".join(lines)
+
+    # 3. Wikipedia API fallback (great for concepts, formulas, history, definitions)
+    try:
+        async with httpx.AsyncClient(
+            timeout=15,
+            headers={"User-Agent": "ADHITHIYA-TelegramBot/1.0"},
+        ) as client:
+            resp = await client.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": query,
+                    "format": "json",
+                    "srlimit": 5,
+                },
+            )
+            resp.raise_for_status()
+            items = resp.json().get("query", {}).get("search", [])
+        for it in items:
+            title = it.get("title", "")
+            snippet = re.sub(r"<[^>]+>", "", it.get("snippet", ""))
+            url = f"https://en.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
+            lines.append(f"- {title} — {url}\n  {snippet}")
+    except Exception:  # noqa: BLE001
+        pass
+
+    return "\n".join(lines) if lines else "No web results found for that query."
 
 
 async def _get_weather(location: str) -> str:
@@ -332,17 +500,16 @@ async def _get_weather(location: str) -> str:
 
 
 def _get_datetime(timezone: Optional[str]) -> str:
-    if timezone:
-        try:
-            from zoneinfo import ZoneInfo
+    tz_name = timezone or "Asia/Kuala_Lumpur"
+    try:
+        from zoneinfo import ZoneInfo
 
-            tz = ZoneInfo(timezone)
-            now = dt.datetime.now(tz)
-            return now.strftime(f"%A, %d %B %Y, %H:%M (%Z) — {timezone}")
-        except Exception:  # noqa: BLE001 - fall back to server time
-            pass
-    now = dt.datetime.now().astimezone()
-    return now.strftime("%A, %d %B %Y, %H:%M (%Z)")
+        tz = ZoneInfo(tz_name)
+        now = dt.datetime.now(tz)
+        return now.strftime(f"%A, %d %B %Y, %H:%M (%Z) — {tz_name}")
+    except Exception:  # noqa: BLE001
+        now = dt.datetime.now().astimezone()
+        return now.strftime("%A, %d %B %Y, %H:%M (%Z)")
 
 
 # ── Dispatcher ───────────────────────────────────────────
@@ -384,8 +551,6 @@ class Toolbox:
         if not self.settings.tools_enabled:
             return []
         schemas = list(TOOL_SCHEMAS)
-        if not self.settings.tavily_api_key:
-            schemas = [s for s in schemas if s["function"]["name"] != "web_search"]
         if self.user_id is None or not self.settings.workspace_enabled:
             schemas = [s for s in schemas if not s["function"]["name"].startswith("workspace_")]
         if self.google is not None:
@@ -407,23 +572,21 @@ class Toolbox:
                 return _get_datetime(arguments.get("timezone"))
             if name == "get_weather":
                 location = str(arguments.get("location", "")).strip()
-                if not location:
-                    return "No location provided."
-                return await _get_weather(location)
+                return await _get_weather(location) if location else "No location provided."
             if name == "web_search":
                 query = str(arguments.get("query", "")).strip()
-                if not query:
-                    return "No query provided."
-                return await _web_search(query, self.settings)
+                return await _web_search(query, self.settings) if query else "No query provided."
             if name == "fetch_webpage":
                 url = str(arguments.get("url", "")).strip()
                 if not url.startswith(("http://", "https://")):
                     return "URL must start with http:// or https://"
                 return await _fetch_webpage(url)
             if name == "run_python":
-                return await self._run_python(arguments)
+                return await self._run_python(arguments, send_document)
             if name == "create_document":
                 return await self._create_document(arguments, send_document)
+            if name == "send_file":
+                return await self._send_file(arguments, send_document)
             if name == "set_reminder":
                 return await self._set_reminder(arguments, send_message)
             if name.startswith("workspace_"):
@@ -436,7 +599,7 @@ class Toolbox:
         except httpx.HTTPStatusError as exc:
             log.warning("Tool %s HTTP error: %s", name, exc)
             return f"Tool '{name}' failed with HTTP {exc.response.status_code}."
-        except Exception as exc:  # noqa: BLE001 - report, don't crash the chat
+        except Exception as exc:  # noqa: BLE001
             log.exception("Tool %s failed", name)
             return f"Tool '{name}' failed: {exc}"
 
@@ -449,7 +612,15 @@ class Toolbox:
                 path = ws.write(str(arguments.get("path", "")), str(arguments.get("content", "")))
                 return f"Saved '{path}' to your persistent workspace."
             if name == "workspace_read":
-                return await asyncio.to_thread(ws.read, str(arguments.get("path", "")))
+                offset = int(arguments.get("offset", 0) or 0)
+                max_chars = int(arguments.get("max_chars", 20_000) or 20_000)
+                return await asyncio.to_thread(
+                    ws.read, str(arguments.get("path", "")), offset, max_chars
+                )
+            if name == "workspace_search":
+                query = str(arguments.get("query", ""))
+                rel = str(arguments.get("path", "") or "")
+                return await asyncio.to_thread(ws.search, query, rel)
             if name == "workspace_list":
                 entries = ws.list()
                 return "\n".join(entries) if entries else "(workspace is empty)"
@@ -463,30 +634,48 @@ class Toolbox:
             return f"Workspace error: {exc}"
         return f"Unknown workspace tool: {name}"
 
-    async def _run_python(self, arguments: dict[str, Any]) -> str:
-        from .sandbox import run_python, wrap_script
+    async def _run_python(
+        self,
+        arguments: dict[str, Any],
+        send_document: Optional[Callable[[str, str], Awaitable[None]]],
+    ) -> str:
+        from .sandbox import cleanup, run_python, wrap_script
 
         code = str(arguments.get("code", ""))
         if not code.strip():
             return "No code provided."
         try:
-            timeout = int(float(arguments.get("timeout", 10)))
+            timeout = int(float(arguments.get("timeout", 20)))
         except (TypeError, ValueError):
-            timeout = 10
-        result = await asyncio.to_thread(run_python, wrap_script(code), timeout)
-        summary = result.summary()
-        if result.timed_out:
-            summary += "\nHint: keep the script short and print only what matters."
-        return summary
+            timeout = 20
+
+        ws_root = self.workspace.root if self.workspace is not None else None
+        result = await asyncio.to_thread(run_python, wrap_script(code), timeout, True, ws_root)
+        try:
+            summary = result.summary()
+            if result.files and send_document is not None:
+                delivered: list[str] = []
+                for fpath in result.files[:5]:
+                    fname = os.path.basename(fpath)
+                    if os.path.getsize(fpath) <= 45_000_000:
+                        await send_document(fpath, fname)
+                        delivered.append(fname)
+                if delivered:
+                    summary += f"\n\n[Delivered generated file(s) to Telegram chat: {', '.join(delivered)}]"
+            if result.timed_out:
+                summary += "\nHint: keep the script concise and print only what matters."
+            return summary
+        finally:
+            cleanup(result.workdir)
 
     async def _create_document(
         self,
         arguments: dict[str, Any],
         send_document: Optional[Callable[[str, str], Awaitable[None]]],
     ) -> str:
-        from .documents import build_docx, build_xlsx
+        from .documents import build_docx, build_pdf, build_xlsx
 
-        fmt = str(arguments.get("format", "docx")).lower()
+        fmt = str(arguments.get("format", "pdf")).lower()
         spec = arguments.get("spec") or {}
         if not isinstance(spec, dict) or not spec:
             return "Document spec must be a non-empty object."
@@ -494,22 +683,61 @@ class Toolbox:
             return "Document delivery is unavailable in this context."
 
         try:
-            if fmt == "docx":
+            if fmt == "pdf":
+                path = await asyncio.to_thread(build_pdf, spec)
+                filename = f"{_slug(spec.get('title', 'document'))}.pdf"
+            elif fmt == "docx":
                 path = await asyncio.to_thread(build_docx, spec)
                 filename = f"{_slug(spec.get('title', 'document'))}.docx"
             elif fmt == "xlsx":
                 path = await asyncio.to_thread(build_xlsx, spec)
                 filename = f"{_slug(spec.get('title', 'spreadsheet'))}.xlsx"
             else:
-                return "Unsupported format — use docx or xlsx."
-        except ImportError:
-            return "Document libraries are not installed on the server."
+                return "Unsupported format — use pdf, docx, or xlsx."
+        except ImportError as exc:
+            return f"Document library missing on server: {exc}"
         except Exception as exc:  # noqa: BLE001
             log.exception("Document build failed")
             return f"Could not build the document: {exc}"
 
         await send_document(path, filename)
         return f"Document '{filename}' created and sent to the user in chat."
+
+    async def _send_file(
+        self,
+        arguments: dict[str, Any],
+        send_document: Optional[Callable[[str, str], Awaitable[None]]],
+    ) -> str:
+        if send_document is None:
+            return "File delivery is unavailable in this context."
+
+        filename = Path(str(arguments.get("filename") or "output.txt")).name
+        ws_path = str(arguments.get("workspace_path") or "").strip()
+        content = arguments.get("content")
+
+        if ws_path:
+            if self.workspace is None:
+                return "Workspace is unavailable."
+            src = self.workspace.resolve(ws_path)
+            if not src.is_file():
+                return f"No such workspace file: {ws_path}"
+            tmp = tempfile.mktemp(suffix="_" + filename)
+            Path(tmp).write_bytes(src.read_bytes())
+            await send_document(tmp, filename)
+            return f"Sent '{filename}' from workspace to the user."
+
+        if content is None:
+            return "Provide either `content` or `workspace_path`."
+
+        tmp = tempfile.mktemp(suffix="_" + filename)
+        Path(tmp).write_text(str(content), encoding="utf-8")
+        if self.workspace is not None:
+            try:
+                self.workspace.write(f"generated/{filename}", str(content))
+            except Exception:  # noqa: BLE001
+                pass
+        await send_document(tmp, filename)
+        return f"Created and sent '{filename}' to the user in chat."
 
     async def _set_reminder(
         self,
@@ -528,44 +756,57 @@ class Toolbox:
         if send_message is None:
             return "Reminders are unavailable in this context."
 
+        title = self.settings.user_title or "boss"
+
         async def _fire() -> None:
             await asyncio.sleep(minutes * 60)
             try:
-                await send_message(f"⏰ *Reminder*, sir: {text}")
+                await send_message(f"⏰ *Reminder*, {title}: {text}")
             except Exception:  # noqa: BLE001
                 log.exception("Could not deliver reminder")
 
-        asyncio.create_task(_fire())  # noqa: RUF006 - fire-and-forget by design
+        asyncio.create_task(_fire())  # noqa: RUF006
         if minutes >= 1:
             return f"Reminder set for {minutes:g} minutes from now."
         return f"Reminder set for {int(minutes * 60)} seconds from now."
 
 
 async def _fetch_webpage(url: str) -> str:
-    """Fetch a URL and reduce it to readable text."""
+    """Fetch a URL (HTML, plain text, JSON, or online PDF) and return readable text."""
     async with httpx.AsyncClient(
-        timeout=25,
+        timeout=30,
         follow_redirects=True,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; JARVIS-bot/1.0)"},
+        headers={"User-Agent": "Mozilla/5.0 (compatible; ADHITHIYA-bot/2.0)"},
     ) as client:
         resp = await client.get(url)
         resp.raise_for_status()
-        content_type = resp.headers.get("content-type", "")
-        if "text/html" not in content_type and "text/plain" not in content_type:
-            return f"Unsupported content type: {content_type or 'unknown'}"
-        html = resp.text
+        content_type = (resp.headers.get("content-type") or "").lower()
 
-    html = re.sub(r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\1>", " ", html)
-    html = re.sub(r"(?is)<br\s*/?>", "\n", html)
-    html = re.sub(r"(?is)</(p|div|li|h[1-6]|tr)>", "\n", html)
-    text = re.sub(r"(?s)<[^>]+>", " ", html)
-    text = (
-        text.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-        .replace("&quot;", '"').replace("&#39;", "'").replace("&nbsp;", " ")
-    )
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"\n\s*\n+", "\n\n", text).strip()
-    return text[:8000] if text else "The page returned no readable text."
+        if "application/pdf" in content_type or url.lower().split("?", 1)[0].endswith(".pdf"):
+            from .file_reader import extract_file
+
+            extracted = extract_file(resp.content, "remote.pdf", "application/pdf")
+            return extracted.full_text[:18_000] or "PDF returned no selectable text."
+
+        if "application/json" in content_type:
+            return resp.text[:15_000]
+
+        if "text/" not in content_type and "xml" not in content_type:
+            return f"Unsupported content type: {content_type or 'unknown'}"
+        raw_html = resp.text
+
+    try:
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(raw_html, "html.parser")
+        for tag in soup(["script", "style", "noscript", "svg", "head"]):
+            tag.decompose()
+        text = "\n".join(line.strip() for line in soup.get_text("\n").splitlines() if line.strip())
+    except Exception:  # noqa: BLE001
+        text = re.sub(r"(?s)<[^>]+>", " ", raw_html)
+        text = re.sub(r"\s+", " ", text).strip()
+
+    return text[:15_000] if text else "The page returned no readable text."
 
 
 def _slug(text: Any) -> str:

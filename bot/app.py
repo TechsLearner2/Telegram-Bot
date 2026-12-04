@@ -18,7 +18,7 @@ from . import __version__
 from .ai import AIClient
 from .config import settings
 from .deps import Services, set_services
-from .handlers import admin, auth, chat, commands, images, speech, voice
+from .handlers import admin, auth, chat, commands, files, images, speech, voice
 from .storage import Database
 
 log = logging.getLogger("telegram-ai-bot")
@@ -26,12 +26,13 @@ log = logging.getLogger("telegram-ai-bot")
 COMMANDS = [
     BotCommand("start", "Boot sequence"),
     BotCommand("help", "System capabilities"),
+    BotCommand("files", "List workspace & uploaded files"),
     BotCommand("newchat", "Fresh session"),
     BotCommand("clear", "Purge conversation memory"),
-    BotCommand("voice", "Toggle spoken replies"),
     BotCommand("image", "Generate an image from a prompt"),
     BotCommand("status", "System diagnostics"),
-    BotCommand("memory", "See what JARVIS remembers"),
+    BotCommand("memory", "See what ADHITHIYA remembers"),
+    BotCommand("lockstatus", "Passcode & security status"),
     BotCommand("id", "Show your Telegram user ID"),
 ]
 
@@ -69,6 +70,7 @@ def build_application() -> Application:
     # Commands
     application.add_handler(CommandHandler("start", commands.start))
     application.add_handler(CommandHandler("help", commands.help_command))
+    application.add_handler(CommandHandler("files", files.files_command))
     application.add_handler(CommandHandler(["clear", "newchat", "reset"], commands.clear_history))
     application.add_handler(CommandHandler("id", commands.show_id))
     application.add_handler(CommandHandler("status", commands.status_command))
@@ -93,7 +95,8 @@ def build_application() -> Application:
     application.add_handler(CallbackQueryHandler(images.again_callback, pattern="^again:"))
     application.add_handler(CallbackQueryHandler(speech.speak_callback, pattern="^speak:"))
 
-    # Media & text
+    # Media, files & text
+    application.add_handler(MessageHandler(filters.Document.ALL, files.document_message))
     application.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice.voice_message))
     application.add_handler(MessageHandler(filters.PHOTO, images.photo_message))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat.text_message))

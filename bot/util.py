@@ -64,7 +64,12 @@ def message_context(message: Message) -> str:
     if not replied:
         return ""
     quoted = (replied.text or replied.caption or "").strip()
-    if not quoted:
+    if replied.document:
+        fname = getattr(replied.document, "file_name", None) or "uploaded_file"
+        safe_name = re.sub(r"[^\w.\- ()+]", "_", fname).strip() or "uploaded_file"
+        doc_tag = f"uploaded file at workspace path 'uploads/{safe_name}'"
+        quoted = f"{doc_tag} — {quoted}" if quoted else doc_tag
+    elif not quoted:
         if replied.voice or replied.audio:
             quoted = "[voice message]"
         elif replied.photo:

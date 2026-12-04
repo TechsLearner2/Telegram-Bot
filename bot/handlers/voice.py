@@ -59,9 +59,19 @@ async def voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     history = await load_context(services.db, user.id, settings)
     prompt = message_context(message) + transcript
 
+    from .files import make_delivery_callbacks
+
+    send_msg, send_doc = make_delivery_callbacks(update, context, services)
     try:
         await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-        answer = await services.ai.chat(system_prompt, history, prompt)
+        answer = await services.ai.chat(
+            system_prompt,
+            history,
+            prompt,
+            send_message=send_msg,
+            send_document=send_doc,
+            user_id=user.id,
+        )
     except AIError as exc:
         await message.reply_text(f"⚠️ {exc}")
         return

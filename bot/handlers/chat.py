@@ -11,6 +11,7 @@ from ..ai import AIError
 from ..deps import get_services
 from ..memory import load_context, maybe_compress
 from ..util import message_context, photo_data_url, reply
+from .files import make_delivery_callbacks
 from .speech import auto_voice_enabled, send_spoken
 
 log = logging.getLogger(__name__)
@@ -84,27 +85,7 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     except Exception:  # noqa: BLE001
         pass
 
-    async def _send_to_user(text: str) -> None:
-        """Used by the reminder tool to deliver messages later."""
-        await context.bot.send_message(
-            chat_id=update.effective_chat.id, text=text, parse_mode="Markdown"
-        )
-
-    async def _send_document_to_user(path: str, filename: str) -> None:
-        """Used by the create_document tool to deliver .docx/.xlsx files."""
-        import os
-
-        with open(path, "rb") as handle:
-            await context.bot.send_document(
-                chat_id=update.effective_chat.id,
-                document=handle,
-                filename=filename,
-                caption="📄 As requested, sir.",
-            )
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    send_msg, send_doc = make_delivery_callbacks(update, context, services)
 
     try:
         answer = await services.ai.chat(
@@ -112,8 +93,8 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             history,
             prompt,
             image_data_url=image_data_url,
-            send_message=_send_to_user,
-            send_document=_send_document_to_user,
+            send_message=send_msg,
+            send_document=send_doc,
             user_id=user.id,
         )
     except AIError as exc:
@@ -160,6 +141,6 @@ async def unknown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if message is None:
         return
     await message.reply_text(
-        "I can work with text, voice notes and photos 🙂 "
-        "Send me one of those — or /help for ideas."
+        "I can read text, any file (PDF, Word, Excel, PowerPoint, ZIP, HTML, CSV, code), "
+        "photos, and voice notes 🙂 Send one of those — or /help for ideas."
     )
