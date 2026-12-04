@@ -80,7 +80,15 @@ def _get_id_list(name: str) -> list[int]:
 @dataclass(frozen=True)
 class Settings:
     telegram_token: str = (os.getenv("TELEGRAM_BOT_TOKEN", "") or os.getenv("TG_TOKEN", "")).strip()
-    admin_ids: tuple[int, ...] = field(default_factory=lambda: tuple(_get_id_list("ADMIN_IDS")))
+    admin_ids: tuple[int, ...] = field(
+        default_factory=lambda: tuple(_get_id_list("ADMIN_IDS") or _get_id_list("OWNER_ID"))
+    )
+
+    # ── Passcode lock & breach protection ──────────────────
+    # Set BOT_PASSCODE in Render Environment (never in git) to lock the bot.
+    bot_passcode: str = (os.getenv("BOT_PASSCODE", "") or os.getenv("PASSCODE", "")).strip()
+    max_passcode_attempts: int = max(1, _get_int("MAX_PASSCODE_ATTEMPTS", 5))
+    passcode_lockout_seconds: int = max(30, _get_int("PASSCODE_LOCKOUT_SECONDS", 900))
 
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "").strip()
     openai_base_url: str = os.getenv("OPENAI_BASE_URL", "").strip() or None
