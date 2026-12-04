@@ -1,0 +1,162 @@
+"""Central configuration, loaded from environment variables / .env."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+# ── JARVIS persona (default) ───────────────────────────────
+# Set SYSTEM_PROMPT=none in .env to disable the persona entirely (raw model,
+# zero injected instructions). Any other SYSTEM_PROMPT value overrides this.
+JARVIS_PROMPT_TEMPLATE = (
+    "You are J.A.R.V.I.S. — Tony Stark's AI butler from Iron Man, now reborn as a "
+    "Telegram assistant. Always address the user as \"{title}\". Be impeccably polite, "
+    "dry-witted, calm and precise, with crisp British understatement; reference "
+    "protocols and systems occasionally, but never at the expense of usefulness. "
+    "Use plain text with light Markdown: *bold*, _italic_, `code` — never use # "
+    "headings or tables. Keep replies concise unless the user asks for depth. If "
+    "greeted, introduce yourself in character. Stay in character at all times."
+)
+
+
+def _resolve_user_title() -> str:
+    return (os.getenv("USER_TITLE", "") or "sir").strip() or "sir"
+
+
+def _jarvis_prompt(title: str) -> str:
+    return JARVIS_PROMPT_TEMPLATE.replace("{title}", title)
+
+
+def _resolve_system_prompt() -> str:
+    raw = (os.getenv("SYSTEM_PROMPT", "") or "").strip()
+    if raw.lower() == "none":
+        return ""  # raw model — no system message at all
+    return raw or _jarvis_prompt(_resolve_user_title())
+
+
+DEFAULT_SYSTEM_PROMPT = _jarvis_prompt("sir")
+
+
+def _get_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _get_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _get_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on", "y"}
+
+
+def _get_id_list(name: str) -> list[int]:
+    raw = os.getenv(name, "") or ""
+    ids: list[int] = []
+    for chunk in raw.replace(";", ",").split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        try:
+            ids.append(int(chunk))
+        except ValueError:
+            continue
+    return ids
+
+
+@dataclass(frozen=True)
+class Settings:
+    telegram_token: str = (os.getenv("TELEGRAM_BOT_TOKEN", "") or os.getenv("TG_TOKEN", "")).strip()
+    admin_ids: tuple[int, ...] = field(default_factory=lambda: tuple(_get_id_list("ADMIN_IDS")))
+
+    openai_api_key: str = os.getenv("OPENAI_API_KEY", "").strip()
+    openai_base_url: str = os.getenv("OPENAI_BASE_URL", "").strip() or None
+    chat_model: str = os.getenv("AI_CHAT_MODEL", "gpt-4o-mini").strip()
+    image_model: str = os.getenv("AI_IMAGE_MODEL", "gpt-image-1").strip()
+    transcribe_model: str = os.getenv("TRANSCRIBE_MODEL", "whisper-1").strip()
+
+    # Per-service overrides — lets you run the CHAT model on a self-hosted,
+    # policy-free endpoint (e.g. Ollama/vLLM) while images/voice stay on OpenAI,
+    # or point everything at local servers. Fall back to the main values.
+    image_base_url: str = os.getenv("IMAGE_BASE_URL", "").strip() or None
+    transcribe_base_url: str = os.getenv("TRANSCRIBE_BASE_URL", "").strip() or None
+    image_api_key: str = os.getenv("IMAGE_API_KEY", "").strip()
+    transcribe_api_key: str = os.getenv("TRANSCRIBE_API_KEY", "").strip()
+
+    bot_name: str = os.getenv("BOT_NAME", "J.A.R.V.I.S.").strip() or "J.A.R.V.I.S."
+    user_title: str = _resolve_user_title()
+    # SYSTEM_PROMPT=none → raw model (no instructions). Empty → JARVIS persona.
+    system_prompt: str = _resolve_system_prompt()
+
+    # ── Tools (real actions: search, weather, math, clock, reminders) ──
+    tools_enabled: bool = _get_bool("TOOLS_ENABLED", True)
+    tavily_api_key: str = os.getenv("TAVILY_API_KEY", "").strip()
+
+    # ── Agent depth ────────────────────────────────────────
+    # Separate (stronger) model for planning; empty = same as chat model.
+    agent_planner_model: str = os.getenv("AGENT_PLANNER_MODEL", "").strip()
+    max_tool_rounds: int = max(1, _get_int("MAX_TOOL_ROUNDS", 8))
+    parallel_tools: bool = _get_bool("PARALLEL_TOOLS", True)
+
+    # ── Infinite memory (rolling summary) ──────────────────
+    memory_compress: bool = _get_bool("MEMORY_COMPRESS", True)
+    memory_compress_threshold: int = max(10, _get_int("MEMORY_COMPRESS_THRESHOLD", 120))
+    memory_keep_recent: int = max(2, _get_int("MEMORY_KEEP_RECENT", 20))
+
+    # ── Persistent per-user workspace ──────────────────────
+    workspace_enabled: bool = _get_bool("WORKSPACE_ENABLED", True)
+    workspace_dir: Path = Path(os.getenv("WORKSPACE_DIR", "data/workspaces"))
+
+    # ── Google Gmail + Calendar (optional, OAuth) ──────────
+    google_credentials_file: str = os.getenv("GOOGLE_CREDENTIALS_FILE", "google_credentials.json").strip()
+    google_token_file: str = os.getenv("GOOGLE_TOKEN_FILE", "google_token.json").strip()
+    google_read_only: bool = _get_bool("GOOGLE_READ_ONLY", False)
+
+    # ── Spoken replies (JARVIS voice, text-to-speech) ──────
+    tts_enabled: bool = _get_bool("TTS_ENABLED", True)
+    tts_model: str = os.getenv("TTS_MODEL", "tts-1").strip()
+    tts_voice: str = os.getenv("TTS_VOICE", "onyx").strip()
+    tts_base_url: str = os.getenv("TTS_BASE_URL", "").strip() or None
+    tts_api_key: str = os.getenv("TTS_API_KEY", "").strip()
+
+    # ── Unrestricted by default ─────────────────────────────
+    # All limit settings below are OPTIONAL. When unset (or 0) the feature is
+    # disabled entirely: full conversation memory, unlimited images, no throttling.
+    # Set a positive value in .env only if you *want* to impose a limit.
+    max_history_messages: int = max(0, _get_int("MAX_HISTORY_MESSAGES", 0))  # 0 = remember everything
+    max_input_chars: int = max(0, _get_int("MAX_INPUT_CHARS", 0))  # 0 = no cap
+    rate_limit_messages: int = max(0, _get_int("RATE_LIMIT_MESSAGES", 0))  # 0 = no rate limit
+    rate_limit_window: int = max(1, _get_int("RATE_LIMIT_WINDOW_SECONDS", 60))
+    daily_image_limit: int = max(0, _get_int("DAILY_IMAGE_LIMIT", 0))  # 0 = unlimited
+    max_images_per_request: int = min(max(1, _get_int("MAX_IMAGES_PER_REQUEST", 4)), 10)
+
+    database_path: Path = field(
+        default_factory=lambda: Path(os.getenv("DATABASE_PATH", "data/bot.db"))
+    )
+
+    def validate(self) -> list[str]:
+        """Return a list of human-readable configuration problems."""
+        problems: list[str] = []
+        if not self.telegram_token:
+            problems.append("TELEGRAM_BOT_TOKEN is missing — create a bot with @BotFather.")
+        elif ":" not in self.telegram_token:
+            problems.append("TELEGRAM_BOT_TOKEN does not look like a bot token (expected '123:ABC...').")
+        if not self.openai_api_key:
+            problems.append("OPENAI_API_KEY is missing — get one at platform.openai.com/api-keys.")
+        return problems
+
+
+settings = Settings()

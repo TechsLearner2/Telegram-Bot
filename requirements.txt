@@ -1,1 +1,8 @@
-# stdlib only — no dependencies
+python-telegram-bot>=21.6,<22
+openai>=1.55.0,<2
+python-dotenv>=1.0.1,<2
+python-docx>=1.1.0,<2
+openpyxl>=3.1.0,<4
+google-auth>=2.30,<3
+google-auth-oauthlib>=1.2,<2
+google-api-python-client>=2.130,<3

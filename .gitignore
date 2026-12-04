@@ -1,0 +1,25 @@
+# ─ Python ─
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# ─ Secrets (note: .env in this repo is the secret-free ADHITHIYA preset; real keys live in Render env vars) ─
+.env.local
+.env.*.local
+
+# ─ Google OAuth secrets ─
+google_credentials.json
+google_token.json
+
+# ─ Data ─
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# ─ OS / editors ─
+.DS_Store
+.idea/
+.vscode/
