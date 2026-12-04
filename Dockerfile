@@ -1,6 +1,31 @@
 FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
+
 WORKDIR /app
+
+# curl for healthchecks/debugging; sqlite3 CLI for operators doing manual backups
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl sqlite3 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
 COPY . .
-ENV DATA_DIR=/app/data
-RUN mkdir -p /app/data/media
-CMD python3 server.py & python3 telegram_bridge_cloud.py & wait
+
+# Non-root user. The code sandbox runs Python subprocesses in /tmp, which this
+# user can write to; the SQLite DB lives in the mounted /app/data volume.
+RUN useradd --create-home --uid 1000 jarvis \
+    && mkdir -p /app/data \
+    && chown -R jarvis:jarvis /app
+USER jarvis
+
+VOLUME ["/app/data"]
+
+HEALTHCHECK --interval=60s --timeout=10s --start-period=20s --retries=3 \
+    CMD python -c "import sqlite3,os; sqlite3.connect(os.environ.get('DATABASE_PATH','data/bot.db')).close()"
+
+CMD ["python", "main.py"]

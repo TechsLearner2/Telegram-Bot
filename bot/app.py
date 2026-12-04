@@ -1,0 +1,107 @@
+"""Entry point: wires services and starts long polling."""
+from __future__ import annotations
+
+import logging
+import time
+
+from telegram import BotCommand
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    MessageHandler,
+    filters,
+)
+
+from . import __version__
+from .ai import AIClient
+from .config import settings
+from .deps import Services, set_services
+from .handlers import admin, chat, commands, images, speech, voice
+from .storage import Database
+
+log = logging.getLogger("telegram-ai-bot")
+
+COMMANDS = [
+    BotCommand("start", "Boot sequence"),
+    BotCommand("help", "System capabilities"),
+    BotCommand("newchat", "Fresh session"),
+    BotCommand("clear", "Purge conversation memory"),
+    BotCommand("voice", "Toggle spoken replies"),
+    BotCommand("image", "Generate an image from a prompt"),
+    BotCommand("status", "System diagnostics"),
+    BotCommand("memory", "See what JARVIS remembers"),
+    BotCommand("id", "Show your Telegram user ID"),
+]
+
+
+async def _post_init(application: Application) -> None:
+    await application.bot.set_my_commands(COMMANDS)
+    me = await application.bot.get_me()
+    log.info("Bot online as @%s (%s)", me.username, __version__)
+
+
+def build_application() -> Application:
+    problems = settings.validate()
+    if problems:
+        raise SystemExit(
+            "❌ Configuration problem(s) found:\n  - " + "\n  - ".join(problems) +
+            "\n\nCopy .env.example to .env and fill it in."
+        )
+
+    db = Database(settings.database_path)
+    ai = AIClient(settings)
+    services = Services(settings, db, ai)
+    services.started_at_monotonic = time.monotonic()
+    set_services(services)
+
+    application = (
+        Application.builder()
+        .token(settings.telegram_token)
+        .post_init(_post_init)
+        .build()
+    )
+
+    # Commands
+    application.add_handler(CommandHandler("start", commands.start))
+    application.add_handler(CommandHandler("help", commands.help_command))
+    application.add_handler(CommandHandler(["clear", "newchat", "reset"], commands.clear_history))
+    application.add_handler(CommandHandler("id", commands.show_id))
+    application.add_handler(CommandHandler("status", commands.status_command))
+    application.add_handler(CommandHandler("memory", commands.memory_command))
+    application.add_handler(CommandHandler("forget", commands.forget_summary))
+    application.add_handler(CommandHandler("voice", speech.voice_mode_command))
+    application.add_handler(CommandHandler("image", images.image_command))
+    application.add_handler(CommandHandler("stats", admin.stats))
+    application.add_handler(CommandHandler("diag", admin.diag))
+    application.add_handler(CommandHandler("broadcast", admin.broadcast))
+
+    # Inline buttons
+    application.add_handler(CallbackQueryHandler(commands.menu_callback, pattern="^(newchat|help)$"))
+    application.add_handler(CallbackQueryHandler(images.again_callback, pattern="^again:"))
+    application.add_handler(CallbackQueryHandler(speech.speak_callback, pattern="^speak:"))
+
+    # Media & text
+    application.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice.voice_message))
+    application.add_handler(MessageHandler(filters.PHOTO, images.photo_message))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat.text_message))
+    application.add_handler(MessageHandler(~filters.COMMAND, chat.unknown))
+
+    return application
+
+
+def main() -> None:
+    logging.basicConfig(
+        format="%(asctime)s %(levelname)-8s %(name)s — %(message)s",
+        level=logging.INFO,
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("telegram.ext.Application").setLevel(logging.WARNING)
+
+    application = build_application()
+    log.info("Starting long polling…")
+    application.run_polling(allowed_updates=["message", "callback_query"])
+
+
+if __name__ == "__main__":
+    main()

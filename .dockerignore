@@ -1,0 +1,28 @@
+# Never send local secret overrides into the image (.env itself is the secret-free ADHITHIYA preset)
+.env.*
+!.env
+!.env.example
+!.env.freellmapi.example
+google_credentials.json
+google_token.json
+
+# Local data & backups
+data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+
+# Dev cruft
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.git/
+.gitignore
+.pytest_cache/
+
+# Deployment docs don't need to be in the runtime image
+deploy/
+README.md
+LICENSE
