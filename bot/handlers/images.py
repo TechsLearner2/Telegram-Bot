@@ -1,21 +1,21 @@
-"""Image generation (DALL·E / gpt-image) with quota + 'another' buttons.
-
-* /image <prompt>            → generate one image
-* photo with caption         → generate an image from that caption
-* '🔄 Another' button        → regenerate the same prompt the user used
-"""
+"""Photo Vision (read/solve photos) + /image generation."""
 from __future__ import annotations
 
 import logging
+import re
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from ..ai import AIError
 from ..deps import get_services
-from ..util import md_escape, reply
+from ..memory import load_context, maybe_compress
+from ..util import md_escape, message_context, photo_data_url, reply
+from .files import make_delivery_callbacks
 
 log = logging.getLogger(__name__)
+
+_PAINT_PREFIX = re.compile(r"^(/image\b|draw\b|paint\b|generate\s+an?\s+image\b)", re.IGNORECASE)
 
 
 def _image_keyboard(prompt: str) -> InlineKeyboardMarkup:
@@ -31,10 +31,6 @@ def _image_keyboard(prompt: str) -> InlineKeyboardMarkup:
 
 
 async def _quota_check(update: Update) -> bool:
-    """Return True if the user may generate; otherwise send a notice and False.
-
-    Disabled entirely when DAILY_IMAGE_LIMIT is 0 (the default).
-    """
     services = get_services()
     user = update.effective_user
     message = update.effective_message
@@ -108,30 +104,83 @@ async def image_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             "🎨 *Image generator*\n\n"
             "Use me like this:\n"
             "`/image a neon cyberpunk street market at night`\n\n"
-            "Or send me a *photo with a caption* — I'll paint the caption. 😉",
+            "_Tip: sending a regular photo examines/reads it with Vision!_",
         )
         return
     await _generate(update, context, prompt)
 
 
 async def photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """A photo arrives: with a caption = generate image from it.
-    Without caption = let the user know how to ask about it."""
+    """Examine incoming photos with Vision (or paint if explicitly asked to draw)."""
+    services = get_services()
+    settings = services.settings
     message = update.effective_message
-    if message is None or not message.photo:
+    user = update.effective_user
+    if message is None or user is None or not message.photo:
         return
+
+    services.db.touch_user(user.id, user.username, user.first_name, user.language_code)
     caption = (message.caption or "").strip()
-    if caption:
-        await _generate(update, context, caption)
-    else:
-        await message.reply_text(
-            "📸 Nice photo! Reply to it with a question to ask me about it — "
-            'or send a caption like "draw a futuristic version of this" to create an image.'
+
+    # Only generate art when explicitly requested ("draw ...", "paint ...", "/image ...")
+    if caption and _PAINT_PREFIX.search(caption):
+        clean_prompt = re.sub(r"^/image\s*", "", caption, flags=re.IGNORECASE).strip()
+        await _generate(update, context, clean_prompt or caption)
+        return
+
+    try:
+        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        data_url = await photo_data_url(message, context.bot)
+    except Exception:  # noqa: BLE001
+        log.exception("Could not download photo")
+        await message.reply_text("⚠️ Couldn't download that photo. Please resend it.")
+        return
+
+    if data_url is None:
+        await message.reply_text("📸 That photo is too large (>4.5 MB) — send a slightly smaller shot.")
+        return
+
+    prompt_text = caption or (
+        "Examine this photo carefully. If it shows an exam/homework problem, "
+        "handwritten notes, code, or text, transcribe the key parts and solve/explain clearly."
+    )
+    full_prompt = message_context(message) + prompt_text
+    system_prompt = services.db.get_setting("system_prompt") or settings.system_prompt
+    history = await load_context(services.db, user.id, settings)
+    send_msg, send_doc = make_delivery_callbacks(update, context, services)
+
+    try:
+        answer = await services.ai.chat(
+            system_prompt,
+            history,
+            full_prompt,
+            image_data_url=data_url,
+            send_message=send_msg,
+            send_document=send_doc,
+            user_id=user.id,
         )
+    except AIError as exc:
+        await message.reply_text(f"⚠️ {exc}")
+        return
+    except Exception:  # noqa: BLE001
+        log.exception("Vision chat failed")
+        await message.reply_text("⚠️ Couldn't analyze that photo — make sure a vision-capable model is active.")
+        return
+
+    services.db.add_message(user.id, "user", f"[Photo] {caption or '(sent a photo)'}")
+    services.db.add_message(user.id, "assistant", answer)
+    services.db.bump_counter(user.id, "message_count")
+    services.db.add_daily_usage(user.id, "chat", 1)
+    await maybe_compress(services.db, services.ai, user.id, settings)
+
+    await reply(update, context, answer)
 
 
 async def again_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """'🔄 Another' button under a generated image."""
     query = update.callback_query
     if query is None or not query.data:
         return
@@ -139,6 +188,5 @@ async def again_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await query.answer("Painting another…")
     if not prompt:
         return
-    # Reuse the same pipeline; route through the original message so replies land in chat.
     if update.effective_message is not None and update.effective_user is not None:
         await _generate(update, context, prompt)

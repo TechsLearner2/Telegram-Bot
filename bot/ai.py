@@ -114,11 +114,22 @@ class AIClient:
                 response = await self._chat_client.chat.completions.create(**create_kwargs)
             except Exception as exc:  # noqa: BLE001
                 message = str(exc).lower()
-                toolish = ("tool" in message or "function" in message)
+                toolish = any(
+                    k in message
+                    for k in ("tool", "function", "schema", "unrecognized request argument")
+                )
                 if schemas and toolish:
                     # Model/endpoint doesn't support tool calling — retry plain.
                     log.warning("Tool calling unsupported by model; retrying without tools")
                     schemas = []
+                    last_error = exc
+                    continue
+                visionish = image_data_url is not None and any(
+                    k in message for k in ("image", "vision", "multimodal", "content must be a string")
+                )
+                if visionish and model == "auto":
+                    log.warning("Router picked a text-only model for vision; retrying with gemini-2.5-flash")
+                    model = "gemini-2.5-flash"
                     last_error = exc
                     continue
                 raise self._as_user_error(exc) from exc
