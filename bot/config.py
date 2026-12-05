@@ -91,10 +91,15 @@ class Settings:
     passcode_lockout_seconds: int = max(30, _get_int("PASSCODE_LOCKOUT_SECONDS", 900))
 
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "").strip()
-    openai_base_url: str = os.getenv("OPENAI_BASE_URL", "").strip() or None
-    chat_model: str = os.getenv("AI_CHAT_MODEL", "gpt-4o-mini").strip()
-    image_model: str = os.getenv("AI_IMAGE_MODEL", "gpt-image-1").strip()
-    transcribe_model: str = os.getenv("TRANSCRIBE_MODEL", "whisper-1").strip()
+    openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1").strip() or None
+    chat_model: str = os.getenv("AI_CHAT_MODEL", "openrouter/free").strip()
+    image_model: str = os.getenv("AI_IMAGE_MODEL", "flux").strip()
+    video_model: str = os.getenv("AI_VIDEO_MODEL", "ltx-2").strip()
+    transcribe_model: str = os.getenv("TRANSCRIBE_MODEL", "whisper-large-v3").strip()
+
+    # Optional neural video / media keys (falls back to built-in free engines when empty)
+    pollinations_api_key: str = os.getenv("POLLINATIONS_API_KEY", "").strip()
+    hf_token: str = os.getenv("HF_TOKEN", "").strip()
 
     # Per-service overrides — lets you run the CHAT model on a self-hosted,
     # policy-free endpoint (e.g. Ollama/vLLM) while images/voice stay on OpenAI,

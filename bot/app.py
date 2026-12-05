@@ -18,7 +18,7 @@ from . import __version__
 from .ai import AIClient
 from .config import settings
 from .deps import Services, set_services
-from .handlers import admin, auth, chat, commands, files, images, speech, voice
+from .handlers import admin, auth, chat, commands, files, images, speech, videos, voice
 from .storage import Database
 
 log = logging.getLogger("telegram-ai-bot")
@@ -26,10 +26,11 @@ log = logging.getLogger("telegram-ai-bot")
 COMMANDS = [
     BotCommand("start", "Boot sequence"),
     BotCommand("help", "System capabilities"),
+    BotCommand("video", "Generate an MP4 video from a prompt"),
+    BotCommand("image", "Generate an image from a prompt"),
     BotCommand("files", "List workspace & uploaded files"),
     BotCommand("newchat", "Fresh session"),
     BotCommand("clear", "Purge conversation memory"),
-    BotCommand("image", "Generate an image from a prompt"),
     BotCommand("status", "System diagnostics"),
     BotCommand("memory", "See what ADHITHIYA remembers"),
     BotCommand("lockstatus", "Passcode & security status"),
@@ -78,6 +79,7 @@ def build_application() -> Application:
     application.add_handler(CommandHandler("forget", commands.forget_summary))
     application.add_handler(CommandHandler("voice", speech.voice_mode_command))
     application.add_handler(CommandHandler("image", images.image_command))
+    application.add_handler(CommandHandler(["video", "animate"], videos.video_command))
     application.add_handler(CommandHandler(["unlock", "pass", "passcode", "login"], auth.unlock_command))
     application.add_handler(CommandHandler("lockstatus", auth.lock_status))
     application.add_handler(CommandHandler("setpasscode", auth.set_passcode))
@@ -93,9 +95,11 @@ def build_application() -> Application:
     # Inline buttons
     application.add_handler(CallbackQueryHandler(commands.menu_callback, pattern="^(newchat|help)$"))
     application.add_handler(CallbackQueryHandler(images.again_callback, pattern="^again:"))
+    application.add_handler(CallbackQueryHandler(videos.video_again_callback, pattern="^vagain:"))
     application.add_handler(CallbackQueryHandler(speech.speak_callback, pattern="^speak:"))
 
     # Media, files & text
+    application.add_handler(MessageHandler(filters.VIDEO | filters.VIDEO_NOTE, videos.incoming_video_message))
     application.add_handler(MessageHandler(filters.Document.ALL, files.document_message))
     application.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice.voice_message))
     application.add_handler(MessageHandler(filters.PHOTO, images.photo_message))

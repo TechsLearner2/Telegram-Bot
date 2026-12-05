@@ -65,7 +65,7 @@ async def speak_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     services = get_services()
-    original = await services.db.get_bot_message(int(msg_id))
+    original = services.db.get_bot_message(int(msg_id))
     if not original:
         await query.answer("That reply is no longer in memory.", show_alert=False)
         return

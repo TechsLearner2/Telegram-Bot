@@ -62,14 +62,14 @@ async def diag(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"Version: `{__version__}`\n"
         f"Python: `{platform.python_version()}`\n"
         f"Chat model: `{settings.chat_model}`\n"
+        f"Video model: `{settings.video_model}`\n"
         f"Image model: `{settings.image_model}`\n"
         f"STT model: `{settings.transcribe_model}`\n"
-        f"Chat endpoint: `{settings.openai_base_url or 'api.openai.com (hosted)'}`\n"
+        f"Chat endpoint: `{settings.openai_base_url or 'https://openrouter.ai/api/v1'}`\n"
         f"History: `{history_desc}`\n"
         f"Rate limit: `{rate_desc}`\n"
         f"Daily image cap: `{image_desc}`\n"
-        f"Admins: `{len(settings.admin_ids)}`\n"
-        f"Base URL override: `{settings.openai_base_url or 'default'}`",
+        f"Admins: `{len(settings.admin_ids)}`",
     )
 
 
