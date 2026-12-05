@@ -11,6 +11,7 @@ from telegram.ext import (
     CommandHandler,
     MessageHandler,
     TypeHandler,
+    ContextTypes,
     filters,
 )
 
@@ -45,6 +46,22 @@ async def _post_init(application: Application) -> None:
     log.info("Bot online as @%s (%s)", me.username, __version__)
 
 
+async def _error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log unexpected update failures and give the user a safe generic response."""
+    error = context.error
+    if error is not None:
+        log.error(
+            "Unhandled exception while processing an update",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+    message = getattr(update, "effective_message", None)
+    if message is not None:
+        try:
+            await message.reply_text("⚠️ Something went wrong while handling that message. Please try again.")
+        except Exception:  # noqa: BLE001 - never recurse from the error handler
+            log.warning("Could not send generic error response to the user")
+
+
 def build_application() -> Application:
     problems = settings.validate()
     if problems:
@@ -65,6 +82,7 @@ def build_application() -> Application:
         .post_init(_post_init)
         .build()
     )
+    application.add_error_handler(_error_handler)
 
     # Zero-trust passcode gate (runs BEFORE all commands, buttons, media & chat)
     application.add_handler(TypeHandler(Update, auth.gate), group=-1)
