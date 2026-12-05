@@ -6,15 +6,22 @@ that directory — path traversal is rejected.
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from pathlib import Path
 
+_NESTED_QUANTIFIER_RE = re.compile(r"\([^()]*[+*][^()]*\)\s*[+*?{]")
+
 
 class Workspace:
     def __init__(self, root: Path, user_id: int) -> None:
-        self.root = (Path(root) / str(user_id)).resolve()
+        self.root = (Path(root) / str(int(user_id))).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.root, 0o700)
+        except OSError:
+            pass
 
     # ── Path safety ──────────────────────────────────────────
     def resolve(self, relative: str) -> Path:
@@ -72,10 +79,13 @@ class Workspace:
         query = (query or "").strip()
         if not query:
             raise ValueError("Empty search query.")
-        try:
-            pattern = re.compile(query, re.IGNORECASE)
-        except re.error:
-            pattern = re.compile(re.escape(query), re.IGNORECASE)
+        if len(query) > 200 or _NESTED_QUANTIFIER_RE.search(query):
+            pattern = re.compile(re.escape(query[:200]), re.IGNORECASE)
+        else:
+            try:
+                pattern = re.compile(query, re.IGNORECASE)
+            except re.error:
+                pattern = re.compile(re.escape(query), re.IGNORECASE)
 
         if relative.strip():
             p = self.resolve(relative)
@@ -88,10 +98,10 @@ class Workspace:
         hits: list[str] = []
         seen: set[Path] = set()
         for fpath in candidates:
-            if not fpath.is_file():
+            if fpath.is_symlink() or not fpath.is_file():
                 continue
             target = self._readable_target(fpath)
-            if target in seen:
+            if target.is_symlink() or target in seen:
                 continue
             seen.add(target)
             # Display clean original path name if reading a sidecar
@@ -105,7 +115,7 @@ class Workspace:
                 continue
 
             for idx, line in enumerate(lines):
-                if pattern.search(line):
+                if pattern.search(line[:4096]):
                     ctx_start = max(0, idx - 1)
                     ctx_end = min(len(lines), idx + 2)
                     snippet = "\n".join(

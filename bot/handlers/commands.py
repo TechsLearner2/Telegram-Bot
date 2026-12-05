@@ -46,6 +46,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "at least, a considerably more compact edition of it.\n\n"
         "I can assist with the following:\n\n"
         "💬 *Conversation & Web* — ask anything; live web search & Python execution built in.\n"
+        "📊 *Data & ML* — Python sandbox with NumPy, SciPy, pandas, scikit-learn, joblib & matplotlib.\n"
         "🎬 *Video Studio* — `/video <prompt>` to render MP4 clips, reply `/video` to animate any photo, or send me a video to analyze.\n"
         "🖼 *Vision & Art* — send a photo of questions/notes/code to solve, or `/image <prompt>` to paint.\n"
         "📄 *Any File* — drop PDFs, Word, Excel, PowerPoint, ZIPs, CSV, HTML, or code files.\n"
@@ -76,7 +77,8 @@ HELP_TEXT = (
     "• *Snap & solve* — send a *photo* (with or without a caption) and I'll read & solve it\n"
     "• *Create & send files* — ask for a `.pdf`, `.docx`, `.xlsx`, Python plot/chart, or code file\n"
     "• *Live web & Python* — built-in web search, webpage/PDF link reader, and Python sandbox\n"
-    "• *Voice notes* — send audio/voice notes for instant transcription & reply\n\n"
+    "• *Machine learning* — NumPy, SciPy, pandas, scikit-learn, joblib & matplotlib in the isolated Python sandbox\n"
+    "• *Voice notes* — send audio/voice notes for transcription & reply; neural text-to-speech is available on demand\n\n"
     "*Commands*\n"
     "/start — boot sequence\n"
     "/help — this briefing\n"
@@ -99,7 +101,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def clear_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = get_services()
     user = update.effective_user
-    assert user is not None
+    if user is None:
+        return
     services.db.clear_history(user.id)
     context.user_data.pop("pending_image_prompt", None)
     await reply(
@@ -175,9 +178,10 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"🔷 Arc reactor: *stable* — uptime {up}\n"
         f"🧠 Core intelligence: `{settings.chat_model}`\n"
         f"🎬 Video engine: `{settings.video_model}` + FLUX/H.264\n"
-        f"🖼 Imagery module: `{settings.image_model}`\n"
-        f"🎤 Auditory processor: `OpenRouter Audio / {settings.transcribe_model}`\n"
-        f"🔊 Speech synthesis: `{settings.tts_voice}` ({voice})\n"
+        f"🖼 Imagery module: `{settings.image_model}` ({'SFW shield active' if settings.safe_image_filter else 'unfiltered'})\n"
+        f"🎤 Auditory processor: `Whisper / {settings.transcribe_model}`\n"
+        f"🔊 Speech synthesis: `{settings.tts_model} · {settings.tts_voice}` ({'enabled' if settings.tts_enabled else 'disabled'}, {voice})\n"
+        "📊 Data science: `NumPy · SciPy · pandas · scikit-learn · joblib · matplotlib`\n"
         f"🛰 Uplink: `{settings.openai_base_url or 'https://openrouter.ai/api/v1'}`\n"
         f"🐍 Runtime: Python {platform.python_version()} · v{__version__}\n\n"
         f"All systems nominal, {settings.user_title}.",

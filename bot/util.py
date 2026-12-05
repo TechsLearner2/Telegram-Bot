@@ -26,7 +26,10 @@ _MD_STRIP = re.compile(r"[*_`~\[\]()>#|]")
 
 def speech_text(markdown: str, limit: int = 3800) -> str:
     """Turn a Markdown reply into clean text suitable for TTS."""
-    text = _MD_STRIP.sub(" ", markdown)
+    text = re.sub(r"<think>.*?</think>", " ", markdown, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"```[\s\S]*?```", " code snippet. ", text)
+    text = re.sub(r"\[([^\]]+)\]\(https?://[^\s)]+\)", r"\1", text)
+    text = _MD_STRIP.sub(" ", text)
     text = re.sub(r"https?://\S+", "the link", text)
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) > limit:

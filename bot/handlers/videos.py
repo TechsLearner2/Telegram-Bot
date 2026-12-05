@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -15,15 +16,36 @@ from ..video import extract_video_storyboard_and_audio
 from .files import TELEGRAM_BOT_DOWNLOAD_LIMIT, make_delivery_callbacks
 
 log = logging.getLogger(__name__)
+_USER_VIDEO_LOCKS: dict[int, asyncio.Lock] = {}
 
 
-def _video_keyboard(prompt: str) -> InlineKeyboardMarkup:
-    # Telegram callback_data has a hard 64-byte UTF-8 ceiling!
-    short_prompt = prompt.encode("utf-8")[:52].decode("utf-8", errors="ignore")
+def _get_video_lock(user_id: int) -> asyncio.Lock:
+    lock = _USER_VIDEO_LOCKS.get(user_id)
+    if lock is None:
+        if len(_USER_VIDEO_LOCKS) >= 4096:
+            stale = [uid for uid, lk in _USER_VIDEO_LOCKS.items() if not lk.locked()]
+            for uid in stale[:2048]:
+                _USER_VIDEO_LOCKS.pop(uid, None)
+        lock = asyncio.Lock()
+        _USER_VIDEO_LOCKS[user_id] = lock
+    return lock
+
+
+def _video_keyboard(prompt: str, user_data: dict | None = None) -> InlineKeyboardMarkup:
+    if len(prompt.encode("utf-8")) <= 52:
+        token = prompt
+    else:
+        digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:12]
+        token = f"#k:{digest}"
+        if isinstance(user_data, dict):
+            store = user_data.setdefault("video_prompt_cache", {})
+            if len(store) >= 64:
+                store.clear()
+            store[digest] = prompt
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("🔄 Another take", callback_data=f"vagain:{short_prompt}"),
+                InlineKeyboardButton("🔄 Another take", callback_data=f"vagain:{token}"),
                 InlineKeyboardButton("🧠 New chat", callback_data="newchat"),
             ]
         ]
@@ -54,29 +76,50 @@ async def _render_and_send(
         )
         return
 
-    try:
-        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="record_video")
-    except Exception:  # noqa: BLE001
-        pass
-
-    status = await message.reply_text("🎬 Rendering your video… (~15–25s)")
-
-    try:
-        mp4_bytes = await services.ai.generate_video(prompt, init_image_bytes=init_image_bytes)
-    except AIError as exc:
-        await status.edit_text(f"⚠️ {exc}")
-        return
-    except Exception:  # noqa: BLE001
-        log.exception("Video generation failed")
-        await status.edit_text("⚠️ Video generation failed. Please try again.")
+    user_lock = _get_video_lock(user.id)
+    if user_lock.locked():
+        await message.reply_text("⏳ Finishing your current video render first — hang tight!")
         return
 
-    services.db.add_daily_usage(user.id, "video", 1)
+    async with user_lock:
+        limit = services.settings.daily_image_limit
+        if limit > 0 and services.db.daily_count(user.id, "video") >= limit:
+            await message.reply_text(
+                f"🎬 You've reached today's video limit ({limit}). "
+                "The limit resets at midnight — see you tomorrow!"
+            )
+            return
+
+        try:
+            await context.bot.send_chat_action(
+                chat_id=update.effective_chat.id, action="record_video"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+        status = await message.reply_text("🎬 Rendering your video… (~15–25s)")
+
+        try:
+            mp4_bytes = await services.ai.generate_video(prompt, init_image_bytes=init_image_bytes)
+        except AIError as exc:
+            await status.edit_text(f"⚠️ {exc}")
+            return
+        except Exception:  # noqa: BLE001
+            log.exception("Video generation failed")
+            await status.edit_text("⚠️ Video generation failed. Please try again.")
+            return
+
+        services.db.add_daily_usage(user.id, "video", 1)
 
     try:
         await status.delete()
     except Exception:  # noqa: BLE001
         pass
+
+    ud = getattr(context, "user_data", None)
+    kb = _video_keyboard(prompt, ud)
+    if isinstance(ud, dict):
+        ud["pending_video_prompt"] = prompt
 
     try:
         caption = f"🎬 *{md_escape(prompt[:220])}*"
@@ -88,7 +131,7 @@ async def _render_and_send(
             supports_streaming=True,
             width=1280,
             height=720,
-            reply_markup=_video_keyboard(prompt),
+            reply_markup=kb,
         )
     except Exception:  # noqa: BLE001
         await message.reply_video(
@@ -98,7 +141,7 @@ async def _render_and_send(
             supports_streaming=True,
             width=1280,
             height=720,
-            reply_markup=_video_keyboard(prompt),
+            reply_markup=kb,
         )
 
 
@@ -128,9 +171,19 @@ async def video_again_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     query = update.callback_query
     if query is None or not query.data:
         return
-    prompt = query.data.removeprefix("vagain:").strip()
+    raw_token = query.data.removeprefix("vagain:").strip()
+    ud = getattr(context, "user_data", None)
+    if raw_token.startswith("#k:") and isinstance(ud, dict):
+        prompt = (ud.get("video_prompt_cache") or {}).get(raw_token[3:], "") or ud.get(
+            "pending_video_prompt", ""
+        )
+    else:
+        prompt = raw_token
+    if not prompt:
+        await query.answer("Prompt expired — send /video <description> again.")
+        return
     await query.answer("🎬 Rendering another take…")
-    if prompt and update.effective_message is not None and update.effective_user is not None:
+    if update.effective_message is not None and update.effective_user is not None:
         await _render_and_send(update, context, prompt)
 
 

@@ -5,8 +5,15 @@ The model supplies a JSON spec; we build the file and the bot sends it in chat.
 from __future__ import annotations
 
 import html
+import os
 import tempfile
 from typing import Any
+
+
+def _mkstemp_path(suffix: str) -> str:
+    fd, path = tempfile.mkstemp(prefix="adh_doc_", suffix=suffix)
+    os.close(fd)
+    return path
 
 
 def build_pdf(spec: dict[str, Any]) -> str:
@@ -25,7 +32,7 @@ def build_pdf(spec: dict[str, Any]) -> str:
         TableStyle,
     )
 
-    path = tempfile.mktemp(suffix=".pdf")
+    path = _mkstemp_path(".pdf")
     doc = SimpleDocTemplate(
         path,
         pagesize=A4,
@@ -125,7 +132,7 @@ def build_docx(spec: dict[str, Any]) -> str:
             if isinstance(row, list) and row:
                 doc.add_paragraph(" | ".join(str(cell) for cell in row))
 
-    path = tempfile.mktemp(suffix=".docx")
+    path = _mkstemp_path(".docx")
     doc.save(path)
     return path
 
@@ -144,7 +151,7 @@ def build_xlsx(spec: dict[str, Any]) -> str:
     for sheet_spec in sheets:
         name = str(sheet_spec.get("name") or "Sheet")[:31] or "Sheet"
         ws = wb.create_sheet(title=name)
-        headers = [str(h) for h in (sheet_spec.get("headers") or [])]
+        headers = [_xlsx_value(str(h)) for h in (sheet_spec.get("headers") or [])]
         if headers:
             ws.append(headers)
             for cell in ws[1]:
@@ -156,14 +163,23 @@ def build_xlsx(spec: dict[str, Any]) -> str:
             width = max((len(str(c.value or "")) for c in col_cells), default=8)
             ws.column_dimensions[col_cells[0].column_letter].width = min(max(10, width + 2), 40)
 
-    path = tempfile.mktemp(suffix=".xlsx")
+    path = _mkstemp_path(".xlsx")
     wb.save(path)
     return path
 
 
 def _xlsx_value(value: Any) -> Any:
-    if isinstance(value, (int, float, str)) or value is None:
+    if value is None or isinstance(value, (int, float)) and not isinstance(value, bool):
         return value
     if isinstance(value, bool):
         return str(value)
-    return str(value)
+    text = str(value)
+    stripped = text.lstrip()
+    if stripped.startswith(("=", "@")):
+        return "'" + text
+    if stripped.startswith(("+", "-")):
+        try:
+            float(stripped)
+        except ValueError:
+            return "'" + text
+    return text

@@ -17,11 +17,12 @@ class _Health(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    host = os.environ.get("HEALTH_HOST", "0.0.0.0")  # nosec B104
     port = int(os.environ.get("PORT", "10000"))
     try:
-        server = HTTPServer(("0.0.0.0", port), _Health)
+        server = HTTPServer((host, port), _Health)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        print(f"/health keep-alive server on :{port}")
+        print(f"/health keep-alive server on {host}:{port}")
     except Exception as e:  # never block the bot if the port is taken
         print("health server not started:", e)
     main()

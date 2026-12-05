@@ -6,13 +6,14 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# curl for healthchecks/debugging; sqlite3 CLI for backups; ffmpeg for video gen
+# curl for healthchecks/debugging; sqlite3 CLI for backups; ffmpeg for voice/video; libgomp1 for ML (OpenMP)
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl sqlite3 ffmpeg \
+    && apt-get install -y --no-install-recommends curl sqlite3 ffmpeg libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --upgrade "pip>=26.2" "setuptools>=84.1.0" \
+    && pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
