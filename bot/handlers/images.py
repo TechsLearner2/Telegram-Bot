@@ -16,14 +16,15 @@ from .files import make_delivery_callbacks
 log = logging.getLogger(__name__)
 
 _PAINT_PREFIX = re.compile(r"^(/image\b|draw\b|paint\b|generate\s+an?\s+image\b)", re.IGNORECASE)
+_VIDEO_PREFIX = re.compile(r"^(/video\b|animate\b|make\s+a?\s*video\b)", re.IGNORECASE)
 
 
 def _image_keyboard(prompt: str) -> InlineKeyboardMarkup:
-    data = f"again:{prompt[:120]}"
+    short = prompt.encode("utf-8")[:52].decode("utf-8", errors="ignore")
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("🔄 Another", callback_data=data),
+                InlineKeyboardButton("🔄 Another", callback_data=f"again:{short}"),
                 InlineKeyboardButton("🧠 New chat", callback_data="newchat"),
             ]
         ]
@@ -121,6 +122,21 @@ async def photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     services.db.touch_user(user.id, user.username, user.first_name, user.language_code)
     caption = (message.caption or "").strip()
+
+    # Photo + "/video ..." or "animate ..." -> photo-to-video!
+    if caption and _VIDEO_PREFIX.search(caption):
+        from .videos import _render_and_send
+
+        tg_file = await context.bot.get_file(message.photo[-1].file_id)
+        init_bytes = bytes(await tg_file.download_as_bytearray())
+        clean_vprompt = re.sub(r"^/video\s*", "", caption, flags=re.IGNORECASE).strip()
+        await _render_and_send(
+            update,
+            context,
+            clean_vprompt or "cinematic camera motion, atmospheric lighting",
+            init_image_bytes=init_bytes,
+        )
+        return
 
     # Only generate art when explicitly requested ("draw ...", "paint ...", "/image ...")
     if caption and _PAINT_PREFIX.search(caption):

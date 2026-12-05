@@ -6,9 +6,9 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# curl for healthchecks/debugging; sqlite3 CLI for operators doing manual backups
+# curl for healthchecks/debugging; sqlite3 CLI for backups; ffmpeg for video gen
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl sqlite3 \
+    && apt-get install -y --no-install-recommends curl sqlite3 ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

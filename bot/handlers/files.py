@@ -41,11 +41,20 @@ def make_delivery_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         ext = Path(filename).suffix.lower()
         try:
             with open(path, "rb") as handle:
-                if ext in {".png", ".jpg", ".jpeg", ".webp"} and os.path.getsize(path) <= 9_500_000:
+                if ext == ".mp4" and os.path.getsize(path) <= 45_000_000:
+                    await context.bot.send_video(
+                        chat_id=chat_id,
+                        video=handle,
+                        filename=filename,
+                        caption=f"🎬 `{filename}`",
+                        parse_mode="Markdown",
+                        supports_streaming=True,
+                    )
+                elif ext in {".png", ".jpg", ".jpeg", ".webp"} and os.path.getsize(path) <= 9_500_000:
                     await context.bot.send_photo(
                         chat_id=chat_id,
                         photo=handle,
-                        caption=f"📊 {filename}",
+                        caption=f"🖼 {filename}",
                     )
                 else:
                     await context.bot.send_document(

@@ -279,6 +279,50 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "generate_video",
+            "description": (
+                "Generate and send an MP4 video directly to the user in Telegram from a "
+                "visual description. Call this whenever the user asks to create, render, "
+                "make, or animate a video clip."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": (
+                            "Rich visual & motion description of the scene, camera movement, "
+                            "subject, lighting, and atmosphere."
+                        ),
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_image",
+            "description": (
+                "Generate and send an AI image/illustration directly to the user in Telegram "
+                "when the user asks in chat to draw, paint, or generate a picture/photo/logo."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "Detailed visual prompt for the image.",
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "set_reminder",
             "description": (
                 "Set a reminder ONLY when the user explicitly asks to be reminded. "
@@ -587,6 +631,10 @@ class Toolbox:
                 return await self._create_document(arguments, send_document)
             if name == "send_file":
                 return await self._send_file(arguments, send_document)
+            if name == "generate_video":
+                return await self._generate_video_tool(arguments, send_document)
+            if name == "generate_image":
+                return await self._generate_image_tool(arguments, send_document)
             if name == "set_reminder":
                 return await self._set_reminder(arguments, send_message)
             if name.startswith("workspace_"):
@@ -738,6 +786,48 @@ class Toolbox:
                 pass
         await send_document(tmp, filename)
         return f"Created and sent '{filename}' to the user in chat."
+
+    async def _generate_video_tool(
+        self,
+        arguments: dict[str, Any],
+        send_document: Optional[Callable[[str, str], Awaitable[None]]],
+    ) -> str:
+        prompt = str(arguments.get("prompt", "")).strip()
+        if not prompt:
+            return "No video prompt provided."
+        if send_document is None:
+            return "Video delivery is unavailable in this context."
+
+        from .deps import get_services
+
+        mp4_bytes = await get_services().ai.generate_video(prompt)
+        filename = f"{_slug(prompt[:40])}.mp4"
+        fd, tmp_path = tempfile.mkstemp(prefix="adhithiya_vid_", suffix=".mp4")
+        os.close(fd)
+        Path(tmp_path).write_bytes(mp4_bytes)
+        await send_document(tmp_path, filename)
+        return f"Generated and sent MP4 video '{filename}' ({len(mp4_bytes) // 1024} KB) to the user."
+
+    async def _generate_image_tool(
+        self,
+        arguments: dict[str, Any],
+        send_document: Optional[Callable[[str, str], Awaitable[None]]],
+    ) -> str:
+        prompt = str(arguments.get("prompt", "")).strip()
+        if not prompt:
+            return "No image prompt provided."
+        if send_document is None:
+            return "Image delivery is unavailable in this context."
+
+        from .deps import get_services
+
+        images = await get_services().ai.generate_image(prompt, count=1)
+        filename = f"{_slug(prompt[:40])}.png"
+        fd, tmp_path = tempfile.mkstemp(prefix="adhithiya_img_", suffix=".png")
+        os.close(fd)
+        Path(tmp_path).write_bytes(images[0])
+        await send_document(tmp_path, filename)
+        return f"Generated and sent image '{filename}' to the user."
 
     async def _set_reminder(
         self,

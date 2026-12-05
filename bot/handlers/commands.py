@@ -46,10 +46,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "at least, a considerably more compact edition of it.\n\n"
         "I can assist with the following:\n\n"
         "💬 *Conversation & Web* — ask anything; live web search & Python execution built in.\n"
+        "🎬 *Video Studio* — `/video <prompt>` to render MP4 clips, reply `/video` to animate any photo, or send me a video to analyze.\n"
+        "🖼 *Vision & Art* — send a photo of questions/notes/code to solve, or `/image <prompt>` to paint.\n"
         "📄 *Any File* — drop PDFs, Word, Excel, PowerPoint, ZIPs, CSV, HTML, or code files.\n"
-        "📸 *Vision* — send a photo of questions/notes/code to read & solve, or /image to paint.\n"
-        "🎤 *Voice* — send a voice note; I shall transcribe and answer.\n"
-        "📤 *Create & Send* — ask me to generate `.pdf`, `.docx`, `.xlsx`, charts, or code files!\n\n"
+        "🎤 *Voice* — send a voice note or tap *🔊 Speak* for spoken replies.\n"
+        "📤 *Create & Send* — ask me to generate `.mp4`, `.pdf`, `.docx`, `.xlsx`, charts, or code files!\n\n"
         "How may I be of service?",
     )
     message = update.effective_message
@@ -69,6 +70,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 HELP_TEXT = (
     "*System capabilities*\n"
+    "• *Video generation* — `/video <prompt>` (or ask in chat) to generate a 720p MP4 clip; reply `/video` to a photo to animate it!\n"
+    "• *Watch videos* — send any video clip or video note and ask questions about it\n"
     "• *Read any file* — drop `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.zip`, `.csv`, `.html`, `.ipynb`, `.db`, or any code/text file\n"
     "• *Snap & solve* — send a *photo* (with or without a caption) and I'll read & solve it\n"
     "• *Create & send files* — ask for a `.pdf`, `.docx`, `.xlsx`, Python plot/chart, or code file\n"
@@ -77,9 +80,10 @@ HELP_TEXT = (
     "*Commands*\n"
     "/start — boot sequence\n"
     "/help — this briefing\n"
+    "/video _prompt_ — generate an MP4 video (or reply to a photo)\n"
+    "/image _prompt_ — generate AI imagery\n"
     "/files — list uploaded & workspace files\n"
     "/newchat — fresh session, memory purged\n"
-    "/image _prompt_ — generate imagery\n"
     "/voice — toggle spoken replies\n"
     "/status — system diagnostics\n"
     "/memory — what I remember about you\n"
@@ -170,10 +174,11 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         "⚡ *Status report*\n"
         f"🔷 Arc reactor: *stable* — uptime {up}\n"
         f"🧠 Core intelligence: `{settings.chat_model}`\n"
+        f"🎬 Video engine: `{settings.video_model}` + FLUX/H.264\n"
         f"🖼 Imagery module: `{settings.image_model}`\n"
-        f"🎤 Auditory processor: `{settings.transcribe_model}`\n"
+        f"🎤 Auditory processor: `OpenRouter Audio / {settings.transcribe_model}`\n"
         f"🔊 Speech synthesis: `{settings.tts_voice}` ({voice})\n"
-        f"🛰 Uplink: `{settings.openai_base_url or 'api.openai.com'}`\n"
+        f"🛰 Uplink: `{settings.openai_base_url or 'https://openrouter.ai/api/v1'}`\n"
         f"🐍 Runtime: Python {platform.python_version()} · v{__version__}\n\n"
         f"All systems nominal, {settings.user_title}.",
     )
