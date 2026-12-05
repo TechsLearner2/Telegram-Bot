@@ -6,6 +6,7 @@ handlers that care about blocking, but SQLite with WAL handles this well).
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -84,7 +85,16 @@ class Database:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.path.parent, 0o700)
+        except OSError:
+            pass
         self._init()
+        try:
+            if self.path.exists():
+                os.chmod(self.path, 0o600)
+        except OSError:
+            pass
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -126,11 +136,15 @@ class Database:
             )
 
     def bump_counter(self, user_id: int, column: str) -> None:
-        assert column in {"message_count", "image_count"}
+        queries = {
+            "message_count": "UPDATE users SET message_count = message_count + 1 WHERE user_id = ?",
+            "image_count": "UPDATE users SET image_count = image_count + 1 WHERE user_id = ?",
+        }
+        sql = queries.get(column)
+        if sql is None:
+            raise ValueError(f"Unsupported counter column: {column!r}")
         with self._conn() as conn:
-            conn.execute(
-                f"UPDATE users SET {column} = {column} + 1 WHERE user_id = ?", (user_id,)
-            )
+            conn.execute(sql, (user_id,))
 
     def stats(self) -> dict[str, int]:
         out: dict[str, int] = {}
@@ -166,13 +180,19 @@ class Database:
             )
             return int(cursor.lastrowid or 0)
 
-    def get_bot_message(self, message_id: int) -> str | None:
-        """Fetch a stored assistant reply by its id."""
+    def get_bot_message(self, message_id: int, user_id: int | None = None) -> str | None:
+        """Fetch a stored assistant reply by its id, scoped to ``user_id`` when provided."""
         with self._conn() as conn:
-            row = conn.execute(
-                "SELECT content FROM messages WHERE id = ? AND role = 'assistant'",
-                (message_id,),
-            ).fetchone()
+            if user_id is not None:
+                row = conn.execute(
+                    "SELECT content FROM messages WHERE id = ? AND user_id = ? AND role = 'assistant'",
+                    (message_id, user_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT content FROM messages WHERE id = ? AND role = 'assistant'",
+                    (message_id,),
+                ).fetchone()
         return row["content"] if row else None
 
     def history(self, user_id: int, limit: int) -> list[dict[str, str]]:

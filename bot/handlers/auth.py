@@ -16,6 +16,7 @@ log = logging.getLogger(__name__)
 
 PASSCODE_OVERRIDE_KEY = "bot_passcode_override"
 PASSCODE_DISABLED_SENTINEL = "__DISABLED__"
+PASSCODE_HASH_PREFIX = "sha256:"
 MYT = timezone(timedelta(hours=8))
 
 
@@ -23,14 +24,27 @@ def passcode_hash(passcode: str) -> str:
     return hashlib.sha256(passcode.encode("utf-8")).hexdigest()
 
 
-def active_passcode(services: Services) -> str:
-    """Return the active passcode, or '' when passcode lock is disabled."""
+def active_passcode_hash(services: Services) -> str:
+    """Return the active SHA-256 passcode digest, or '' when passcode lock is disabled."""
     override = services.db.get_setting(PASSCODE_OVERRIDE_KEY)
     if override == PASSCODE_DISABLED_SENTINEL:
         return ""
     if override:
-        return override.strip()
-    return services.settings.bot_passcode
+        cleaned = override.strip()
+        if cleaned.startswith(PASSCODE_HASH_PREFIX):
+            return cleaned[len(PASSCODE_HASH_PREFIX) :]
+        # Migrate legacy plaintext override in-place so raw passcodes never remain on disk
+        digest = passcode_hash(cleaned)
+        services.db.set_setting(PASSCODE_OVERRIDE_KEY, f"{PASSCODE_HASH_PREFIX}{digest}")
+        return digest
+    if services.settings.bot_passcode:
+        return passcode_hash(services.settings.bot_passcode)
+    return ""
+
+
+def active_passcode(services: Services) -> str:
+    """Return non-empty marker when passcode lock is active, or '' when disabled."""
+    return active_passcode_hash(services)
 
 
 def owner_ids(services: Services) -> list[int]:
@@ -172,12 +186,10 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await update.effective_message.reply_text("⛔ Access denied.")
         raise ApplicationHandlerStop
 
-    passcode = active_passcode(services)
-    if not passcode:
+    p_hash = active_passcode_hash(services)
+    if not p_hash:
         # No passcode configured — bot operates open.
         return
-
-    p_hash = passcode_hash(passcode)
 
     # 3. Already-unlocked users pass through (unless they re-send /unlock).
     if services.db.is_user_authorized(user.id, p_hash):
@@ -239,11 +251,12 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     raw_text = (message.text or "").strip()
 
     # 6. Allow `/id` safely without touching AI (handy for grabbing ADMIN_IDS),
-    #    while still alerting the owner that someone checked `/id`.
+    #    while still alerting the owner (throttled) that someone checked `/id`.
     if raw_text.lower().split("@", 1)[0] == "/id":
         services.db.log_breach(user.id, user.username, user.first_name, "id_probe", "/id")
-        alert = _format_breach_alert("🔍 Unauthorized /id Check", update, "/id")
-        await _notify_owners(context, services, alert)
+        if services.db.should_send_alert(user.id, cooldown_seconds=120):
+            alert = _format_breach_alert("🔍 Unauthorized /id Check", update, "/id")
+            await _notify_owners(context, services, alert)
         await message.reply_text(
             f"🔒 Bot is passcode-locked.\nYour Telegram ID is: {user.id}\n\n"
             "Send the passcode to unlock."
@@ -252,26 +265,27 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     candidate, is_probe = _extract_candidate(raw_text)
 
-    # 7. Initial `/start` or `/help` knock — prompt for passcode & notify owner
+    # 7. Initial `/start` or `/help` knock — prompt for passcode & notify owner (throttled)
     if is_probe:
         services.db.log_breach(
             user.id, user.username, user.first_name, "start_probe", raw_text or "/start"
         )
-        alert = _format_breach_alert(
-            "🚨 SECURITY NOTICE — Someone Opened Your Bot",
-            update,
-            raw_text or "/start",
-        )
-        await _notify_owners(context, services, alert)
+        if services.db.should_send_alert(user.id, cooldown_seconds=120):
+            alert = _format_breach_alert(
+                "🚨 SECURITY NOTICE — Someone Opened Your Bot",
+                update,
+                raw_text or "/start",
+            )
+            await _notify_owners(context, services, alert)
         await message.reply_text(
             f"🔒 {services.settings.bot_name} is passcode-protected.\n\n"
             "Reply with the passcode (or /unlock <passcode>) to verify access."
         )
         raise ApplicationHandlerStop
 
-    # 8. Check passcode match (constant-time comparison)
+    # 8. Check passcode match (constant-time fixed-length SHA-256 comparison)
     if candidate and hmac.compare_digest(
-        candidate.encode("utf-8"), passcode.encode("utf-8")
+        passcode_hash(candidate), p_hash
     ):
         try:
             await message.delete()
@@ -365,16 +379,15 @@ async def lock_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not user or not message or not is_owner(services, user.id):
         return
 
-    code = active_passcode(services)
-    p_hash = passcode_hash(code) if code else ""
-    unlocked = services.db.list_authorized_users(p_hash) if code else []
+    p_hash = active_passcode_hash(services)
+    unlocked = services.db.list_authorized_users(p_hash) if p_hash else []
     banned = services.db.list_banned_users()
     breaches = services.db.recent_breaches(limit=5)
     owners = owner_ids(services)
 
     lines = [
         "🛡 <b>Security &amp; Passcode Status</b>",
-        f"🔒 <b>Lock state:</b> {'ACTIVE ✅' if code else 'OFF ⚠️ (set BOT_PASSCODE or /setpasscode)'}",
+        f"🔒 <b>Lock state:</b> {'ACTIVE ✅' if p_hash else 'OFF ⚠️ (set BOT_PASSCODE or /setpasscode)'}",
         f"👑 <b>Alert recipients (Owners):</b> <code>{', '.join(map(str, owners)) or 'none'}</code>",
         f"🔓 <b>Unlocked users:</b> {len(unlocked)}",
         f"⛔ <b>Banned users:</b> {len(banned)}",
@@ -426,7 +439,7 @@ async def set_passcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
-    services.db.set_setting(PASSCODE_OVERRIDE_KEY, arg)
+    services.db.set_setting(PASSCODE_OVERRIDE_KEY, f"{PASSCODE_HASH_PREFIX}{passcode_hash(arg)}")
     await context.bot.send_message(
         chat_id=message.chat_id,
         text=(
@@ -446,12 +459,12 @@ async def allow_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await message.reply_text("Usage: /allow <telegram_user_id>")
         return
     target = int(context.args[0])
-    code = active_passcode(services)
-    if not code:
+    p_hash = active_passcode_hash(services)
+    if not p_hash:
         await message.reply_text("Passcode lock is currently OFF — everyone already has access.")
         return
     services.db.unban_user(target)
-    services.db.authorize_user(target, passcode_hash(code), is_owner=False)
+    services.db.authorize_user(target, p_hash, is_owner=False)
     await message.reply_text(f"✅ User {target} is now authorized.")
 
 

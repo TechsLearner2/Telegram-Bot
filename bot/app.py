@@ -32,6 +32,7 @@ COMMANDS = [
     BotCommand("newchat", "Fresh session"),
     BotCommand("clear", "Purge conversation memory"),
     BotCommand("status", "System diagnostics"),
+    BotCommand("voice", "Toggle spoken replies"),
     BotCommand("memory", "See what ADHITHIYA remembers"),
     BotCommand("lockstatus", "Passcode & security status"),
     BotCommand("id", "Show your Telegram user ID"),

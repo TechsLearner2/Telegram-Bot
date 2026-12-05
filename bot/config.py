@@ -97,9 +97,11 @@ class Settings:
     video_model: str = os.getenv("AI_VIDEO_MODEL", "ltx-2").strip()
     transcribe_model: str = os.getenv("TRANSCRIBE_MODEL", "whisper-large-v3").strip()
 
-    # Optional neural video / media keys (falls back to built-in free engines when empty)
+    # Optional neural video / media / speech keys (falls back to built-in free engines when empty)
     pollinations_api_key: str = os.getenv("POLLINATIONS_API_KEY", "").strip()
     hf_token: str = os.getenv("HF_TOKEN", "").strip()
+    groq_api_key: str = os.getenv("GROQ_API_KEY", "").strip()
+    safe_image_filter: bool = _get_bool("SAFE_IMAGE_FILTER", True)
 
     # Per-service overrides — lets you run the CHAT model on a self-hosted,
     # policy-free endpoint (e.g. Ollama/vLLM) while images/voice stay on OpenAI,
@@ -138,10 +140,10 @@ class Settings:
     google_token_file: str = os.getenv("GOOGLE_TOKEN_FILE", "google_token.json").strip()
     google_read_only: bool = _get_bool("GOOGLE_READ_ONLY", False)
 
-    # ── Spoken replies (JARVIS voice, text-to-speech) ──────
+    # ── Spoken replies (JARVIS / ADHITHIYA neural voice, text-to-speech) ──
     tts_enabled: bool = _get_bool("TTS_ENABLED", True)
-    tts_model: str = os.getenv("TTS_MODEL", "tts-1").strip()
-    tts_voice: str = os.getenv("TTS_VOICE", "onyx").strip()
+    tts_model: str = os.getenv("TTS_MODEL", "edge-tts").strip() or "edge-tts"
+    tts_voice: str = os.getenv("TTS_VOICE", "onyx").strip() or "onyx"
     tts_base_url: str = os.getenv("TTS_BASE_URL", "").strip() or None
     tts_api_key: str = os.getenv("TTS_API_KEY", "").strip()
 

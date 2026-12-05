@@ -7,12 +7,14 @@ from __future__ import annotations
 import ast
 import asyncio
 import datetime as dt
+import ipaddress
 import json
 import logging
 import math
 import operator
 import os
 import re
+import socket
 import tempfile
 import urllib.parse
 from pathlib import Path
@@ -122,10 +124,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "description": (
                 "Execute Python 3 in an isolated sandbox and return stdout. "
                 "User's uploaded files are available in './uploads/'. "
-                "Installed libraries include math, statistics, csv, sqlite3, pypdf, "
-                "docx, openpyxl, pptx, bs4, reportlab, and matplotlib. "
-                "Any files saved in the current directory (e.g. plt.savefig('plot.png'), "
-                "'output.csv', 'result.pdf') are automatically sent to the user in Telegram!"
+                "Installed libraries include machine learning & data science "
+                "(numpy, scipy, pandas, scikit-learn / sklearn, joblib, matplotlib, Pillow) "
+                "plus math, statistics, csv, sqlite3, pypdf, docx, openpyxl, pptx, bs4, "
+                "and reportlab. Any files saved in the current directory (e.g. "
+                "plt.savefig('plot.png'), 'model.joblib', 'predictions.csv', 'report.pdf') "
+                "are automatically sent to the user in Telegram!"
             ),
             "parameters": {
                 "type": "object",
@@ -281,9 +285,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_video",
             "description": (
-                "Generate and send an MP4 video directly to the user in Telegram from a "
-                "visual description. Call this whenever the user asks to create, render, "
-                "make, or animate a video clip."
+                "Generate and send a safe-for-work (SFW) MP4 video directly to the user in Telegram "
+                "from a visual description. Call this ONCE whenever the user asks to create, render, "
+                "make, or animate a video clip. Never generate 18+/NSFW content."
             ),
             "parameters": {
                 "type": "object",
@@ -291,8 +295,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "prompt": {
                         "type": "string",
                         "description": (
-                            "Rich visual & motion description of the scene, camera movement, "
-                            "subject, lighting, and atmosphere."
+                            "Clean, family-friendly visual & motion description of the scene, "
+                            "camera movement, modest attire (if people appear), lighting, and atmosphere."
                         ),
                     },
                 },
@@ -305,15 +309,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_image",
             "description": (
-                "Generate and send an AI image/illustration directly to the user in Telegram "
-                "when the user asks in chat to draw, paint, or generate a picture/photo/logo."
+                "Generate and send a safe-for-work (SFW) AI image/illustration directly to the user "
+                "in Telegram when the user asks in chat to draw, paint, or generate a picture/photo/logo. "
+                "Call this ONCE per requested image (do not loop). Never generate 18+/NSFW content."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "prompt": {
                         "type": "string",
-                        "description": "Detailed visual prompt for the image.",
+                        "description": (
+                            "Detailed, safe-for-work visual prompt (modest attire if characters appear; "
+                            "never nude, revealing, or 18+)."
+                        ),
                     },
                 },
                 "required": ["prompt"],
@@ -560,11 +568,32 @@ def _get_datetime(timezone: Optional[str]) -> str:
 class Toolbox:
     """Executes tool calls, given the chat context they belong to."""
 
-    def __init__(self, settings: Settings, user_id: int | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        user_id: int | None = None,
+        *,
+        origin_prompt: str = "",
+    ) -> None:
         self.settings = settings
         self.user_id = user_id
+        self.origin_prompt = origin_prompt or ""
         self._workspace = None
         self._google = None
+        self._images_generated: int = 0
+        self._videos_generated: int = 0
+        self._media_safety_locked: bool = False
+        self._seen_image_prompts: set[str] = set()
+        self._seen_video_prompts: set[str] = set()
+
+    def _origin_utterance(self) -> str:
+        """Extract the user's own message text (stripping '[Replying to ...]' headers)."""
+        raw = (self.origin_prompt or "").strip()
+        if not raw:
+            return ""
+        # Strip leading reply/quote context headers produced by util.message_context()
+        cleaned = re.sub(r"^(?:\[[^\]]+\]\s*\n+)+", "", raw).strip()
+        return cleaned[:2000]
 
     @property
     def workspace(self):
@@ -578,8 +607,23 @@ class Toolbox:
             self._workspace = Workspace(root, self.user_id)
         return self._workspace
 
+    def _user_can_use_google(self) -> bool:
+        """Restrict personal Gmail/Calendar OAuth credentials strictly to bot owners."""
+        if self.user_id is None:
+            return False
+        owners: set[int] = set(self.settings.admin_ids)
+        try:
+            from .deps import get_services
+
+            owners.update(get_services().db.list_owner_ids())
+        except Exception:  # noqa: BLE001
+            pass
+        return bool(owners) and self.user_id in owners
+
     @property
     def google(self):
+        if not self._user_can_use_google():
+            return None
         if self._google is None:
             from .google_apps import get_google_toolbox
 
@@ -769,7 +813,8 @@ class Toolbox:
             src = self.workspace.resolve(ws_path)
             if not src.is_file():
                 return f"No such workspace file: {ws_path}"
-            tmp = tempfile.mktemp(suffix="_" + filename)
+            fd, tmp = tempfile.mkstemp(prefix="adh_file_", suffix="_" + filename)
+            os.close(fd)
             Path(tmp).write_bytes(src.read_bytes())
             await send_document(tmp, filename)
             return f"Sent '{filename}' from workspace to the user."
@@ -777,7 +822,8 @@ class Toolbox:
         if content is None:
             return "Provide either `content` or `workspace_path`."
 
-        tmp = tempfile.mktemp(suffix="_" + filename)
+        fd, tmp = tempfile.mkstemp(prefix="adh_file_", suffix="_" + filename)
+        os.close(fd)
         Path(tmp).write_text(str(content), encoding="utf-8")
         if self.workspace is not None:
             try:
@@ -786,6 +832,27 @@ class Toolbox:
                 pass
         await send_document(tmp, filename)
         return f"Created and sent '{filename}' to the user in chat."
+
+    def _precheck_media_safety(self, prompt: str, kind: str) -> str | None:
+        """Enforce turn-wide safety lockout and screen both tool prompt & origin user text."""
+        if self._media_safety_locked:
+            return (
+                f"{kind.capitalize()} generation is locked for this turn due to the 18+/NSFW safety policy. "
+                "Do not call generate_image or generate_video again; reply to the user politely."
+            )
+        if self.settings.safe_image_filter:
+            from .safety import check_prompt_safety
+
+            ok_tool, _ = check_prompt_safety(prompt)
+            origin = self._origin_utterance()
+            ok_origin, _ = check_prompt_safety(origin) if origin else (True, None)
+            if not ok_tool or not ok_origin:
+                self._media_safety_locked = True
+                return (
+                    f"{kind.capitalize()} generation refused: 18+ / NSFW content is disabled. "
+                    "Do not retry or rephrase."
+                )
+        return None
 
     async def _generate_video_tool(
         self,
@@ -798,14 +865,53 @@ class Toolbox:
         if send_document is None:
             return "Video delivery is unavailable in this context."
 
+        blocked = self._precheck_media_safety(prompt, "video")
+        if blocked:
+            return blocked
+
+        norm_key = re.sub(r"\s+", " ", prompt.lower()).strip()
+        if norm_key in self._seen_video_prompts:
+            return (
+                "That video was already generated and delivered in this turn. "
+                "Do not call generate_video again; reply to the user now."
+            )
+        if self._videos_generated >= 1:
+            return (
+                "Reached the limit of 1 generated video per message. "
+                "Stop calling generate_video and reply to the user now."
+            )
+
+        from .ai import AIError
         from .deps import get_services
 
-        mp4_bytes = await get_services().ai.generate_video(prompt)
+        services = get_services()
+        if self.user_id is not None and self.settings.daily_image_limit > 0:
+            used = services.db.daily_count(self.user_id, "image")
+            if used >= self.settings.daily_image_limit:
+                return f"Daily media limit ({self.settings.daily_image_limit}) reached for today."
+
+        try:
+            mp4_bytes = await services.ai.generate_video(prompt)
+        except AIError as exc:
+            if any(k in str(exc).lower() for k in ("18+", "nsfw", "safety")):
+                self._media_safety_locked = True
+            return f"Video generation refused: {exc} Do not retry."
+
+        self._seen_video_prompts.add(norm_key)
+        self._videos_generated += 1
+        if self.user_id is not None:
+            try:
+                services.db.add_daily_usage(self.user_id, "video", 1)
+            except Exception:  # noqa: BLE001
+                pass
         filename = f"{_slug(prompt[:40])}.mp4"
         fd, tmp_path = tempfile.mkstemp(prefix="adhithiya_vid_", suffix=".mp4")
         os.close(fd)
-        Path(tmp_path).write_bytes(mp4_bytes)
-        await send_document(tmp_path, filename)
+        try:
+            Path(tmp_path).write_bytes(mp4_bytes)
+            await send_document(tmp_path, filename)
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
         return f"Generated and sent MP4 video '{filename}' ({len(mp4_bytes) // 1024} KB) to the user."
 
     async def _generate_image_tool(
@@ -819,14 +925,54 @@ class Toolbox:
         if send_document is None:
             return "Image delivery is unavailable in this context."
 
+        blocked = self._precheck_media_safety(prompt, "image")
+        if blocked:
+            return blocked
+
+        norm_key = re.sub(r"\s+", " ", prompt.lower()).strip()
+        if norm_key in self._seen_image_prompts:
+            return (
+                "That image was already generated and sent to the user in this turn. "
+                "Do not call generate_image again; reply to the user now."
+            )
+        if self._images_generated >= self.settings.max_images_per_request:
+            return (
+                f"Reached the limit of {self.settings.max_images_per_request} generated images for this message. "
+                "Stop calling generate_image and reply to the user now."
+            )
+
+        from .ai import AIError
         from .deps import get_services
 
-        images = await get_services().ai.generate_image(prompt, count=1)
-        filename = f"{_slug(prompt[:40])}.png"
-        fd, tmp_path = tempfile.mkstemp(prefix="adhithiya_img_", suffix=".png")
+        services = get_services()
+        if self.user_id is not None and self.settings.daily_image_limit > 0:
+            used = services.db.daily_count(self.user_id, "image")
+            if used >= self.settings.daily_image_limit:
+                return f"Daily image limit ({self.settings.daily_image_limit}) reached for today."
+
+        try:
+            images = await services.ai.generate_image(prompt, count=1)
+        except AIError as exc:
+            if any(k in str(exc).lower() for k in ("18+", "nsfw", "safety")):
+                self._media_safety_locked = True
+            return f"Image generation refused: {exc} Do not retry."
+
+        self._seen_image_prompts.add(norm_key)
+        self._images_generated += 1
+        if self.user_id is not None:
+            try:
+                services.db.bump_counter(self.user_id, "image_count")
+                services.db.add_daily_usage(self.user_id, "image", 1)
+            except Exception:  # noqa: BLE001
+                pass
+        filename = f"{_slug(prompt[:40])}.jpg"
+        fd, tmp_path = tempfile.mkstemp(prefix="adhithiya_img_", suffix=".jpg")
         os.close(fd)
-        Path(tmp_path).write_bytes(images[0])
-        await send_document(tmp_path, filename)
+        try:
+            Path(tmp_path).write_bytes(images[0])
+            await send_document(tmp_path, filename)
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
         return f"Generated and sent image '{filename}' to the user."
 
     async def _set_reminder(
@@ -861,29 +1007,109 @@ class Toolbox:
         return f"Reminder set for {int(minutes * 60)} seconds from now."
 
 
+MAX_FETCH_BYTES = 10 * 1024 * 1024  # 10 MB response cap
+MAX_FETCH_REDIRECTS = 5
+
+
+def _check_ip_is_public(ip_str: str) -> None:
+    ip = ipaddress.ip_address(ip_str)
+    mapped = getattr(ip, "ipv4_mapped", None)
+    targets = (ip, mapped) if mapped is not None else (ip,)
+    for addr in targets:
+        if (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+        ):
+            raise ValueError(f"Blocked non-public network address: {ip_str}")
+
+
+def validate_public_url(url: str) -> str:
+    """Validate that `url` uses http(s) and resolves exclusively to public routable IPs (anti-SSRF)."""
+    parsed = urllib.parse.urlparse((url or "").strip())
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("URL must start with http:// or https://")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("URL is missing a hostname.")
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        raise ValueError("Blocked internal hostname.")
+
+    # Direct IP literal check before DNS lookup
+    try:
+        _check_ip_is_public(host)
+        return url.strip()
+    except ValueError as exc:
+        if "Blocked non-public" in str(exc):
+            raise
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve hostname '{host}': {exc}") from exc
+
+    if not infos:
+        raise ValueError(f"Could not resolve hostname '{host}'.")
+
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and isinstance(sockaddr[0], str):
+            _check_ip_is_public(sockaddr[0])
+    return url.strip()
+
+
 async def _fetch_webpage(url: str) -> str:
-    """Fetch a URL (HTML, plain text, JSON, or online PDF) and return readable text."""
+    """Fetch a public URL (HTML, plain text, JSON, or online PDF) safely with SSRF & size guards."""
+    current_url = await asyncio.to_thread(validate_public_url, url)
+
     async with httpx.AsyncClient(
         timeout=30,
-        follow_redirects=True,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; ADHITHIYA-bot/2.0)"},
+        follow_redirects=False,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; ADHITHIYA-bot/2.1)"},
     ) as client:
-        resp = await client.get(url)
-        resp.raise_for_status()
-        content_type = (resp.headers.get("content-type") or "").lower()
+        content_bytes = b""
+        content_type = ""
+        for _hop in range(MAX_FETCH_REDIRECTS + 1):
+            async with client.stream("GET", current_url) as resp:
+                if resp.status_code in {301, 302, 303, 307, 308}:
+                    loc = resp.headers.get("location")
+                    if not loc:
+                        raise ValueError("Redirect response missing Location header.")
+                    next_url = urllib.parse.urljoin(current_url, loc)
+                    current_url = await asyncio.to_thread(validate_public_url, next_url)
+                    continue
 
-        if "application/pdf" in content_type or url.lower().split("?", 1)[0].endswith(".pdf"):
-            from .file_reader import extract_file
+                resp.raise_for_status()
+                content_type = (resp.headers.get("content-type") or "").lower()
+                chunks: list[bytes] = []
+                received = 0
+                async for chunk in resp.aiter_bytes():
+                    received += len(chunk)
+                    if received > MAX_FETCH_BYTES:
+                        raise ValueError("Remote response exceeds 10 MB safety limit.")
+                    chunks.append(chunk)
+                content_bytes = b"".join(chunks)
+                break
+        else:
+            raise ValueError("Too many HTTP redirects.")
 
-            extracted = extract_file(resp.content, "remote.pdf", "application/pdf")
-            return extracted.full_text[:18_000] or "PDF returned no selectable text."
+    if "application/pdf" in content_type or current_url.lower().split("?", 1)[0].endswith(".pdf"):
+        from .file_reader import extract_file
 
-        if "application/json" in content_type:
-            return resp.text[:15_000]
+        extracted = extract_file(content_bytes, "remote.pdf", "application/pdf")
+        return extracted.full_text[:18_000] or "PDF returned no selectable text."
 
-        if "text/" not in content_type and "xml" not in content_type:
-            return f"Unsupported content type: {content_type or 'unknown'}"
-        raw_html = resp.text
+    decoded_text = content_bytes.decode("utf-8", errors="replace")
+    if "application/json" in content_type:
+        return decoded_text[:15_000]
+
+    if "text/" not in content_type and "xml" not in content_type:
+        return f"Unsupported content type: {content_type or 'unknown'}"
+    raw_html = decoded_text
 
     try:
         from bs4 import BeautifulSoup

@@ -2,13 +2,17 @@
 
 Hard guarantees (configurable caps):
 * wall-clock timeout (default 15s, max 60s)
-* memory ceiling via RLIMIT_AS on Linux
+* memory, CPU, and file-size ceilings via RLIMIT_AS / RLIMIT_CPU / RLIMIT_FSIZE on Linux
 * no inherited environment variables (secrets are stripped)
-* user's uploaded workspace files mirrored read-only into ./uploads/
+* C-level PEP 578 runtime audit hook blocking outbound network sockets, subprocess
+  spawning, writes outside the ephemeral workdir, and read/write access to bot
+  databases, .env, OAuth tokens, and other users' workspaces
+* user's uploaded workspace files mirrored into ./uploads/
 * headless matplotlib (Agg) ready for generating charts/plots
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -19,6 +23,114 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAX_OUTPUT = 8000
+APP_ROOT = Path(__file__).resolve().parent.parent
+
+_SANDBOX_BOOTSTRAP = """\
+import os
+import sys
+
+def _run():
+    cfg = __SANDBOX_CFG__
+    real_workdir = os.path.realpath(cfg["workdir"])
+    protected_roots = [os.path.realpath(p) for p in cfg["protected_roots"] if p]
+    py_prefixes = [
+        os.path.realpath(p)
+        for p in cfg["py_prefixes"]
+        if p and os.path.realpath(p) != os.path.realpath(cfg["app_root"])
+    ]
+
+    with open(os.path.join(real_workdir, ".user_code.py"), "r", encoding="utf-8") as fh:
+        source = fh.read()
+    compiled = compile(source, "sandbox_script.py", "exec")
+
+    WRITE_FLAGS = (
+        os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+    )
+    BLOCKED_PROC = {
+        "subprocess.Popen",
+        "os.system",
+        "os.exec",
+        "os.spawn",
+        "os.posix_spawn",
+        "os.fork",
+        "os.forkpty",
+        "pty.spawn",
+    }
+    BLOCKED_NET = {
+        "socket.connect",
+        "socket.bind",
+        "socket.sendto",
+        "socket.sendmsg",
+    }
+    MUTATE_FS = {
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "os.chmod",
+        "os.chown",
+        "os.mkdir",
+        "shutil.rmtree",
+    }
+
+    def _in_dir(target, root):
+        return target == root or target.startswith(root + os.sep)
+
+    def _check_path(raw_path, is_write=False):
+        if raw_path is None or isinstance(raw_path, int):
+            return
+        try:
+            p_str = os.fsdecode(raw_path)
+        except Exception:
+            raise PermissionError("Invalid path in sandbox.")
+        real = os.path.realpath(p_str)
+        if _in_dir(real, real_workdir) or real == "/dev/null":
+            return
+        if is_write:
+            raise PermissionError(f"Sandbox blocked write outside workspace: {p_str}")
+        if real.startswith("/proc/") and real.endswith("/environ"):
+            raise PermissionError("Sandbox blocked access to process environment.")
+        for proot in protected_roots:
+            if _in_dir(real, proot):
+                if any(_in_dir(real, py_p) for py_p in py_prefixes):
+                    return
+                raise PermissionError("Sandbox blocked access to protected application files.")
+
+    def _audit_hook(event, args):
+        if event in BLOCKED_PROC:
+            raise PermissionError(f"Process spawning ({event}) is disabled in sandbox.")
+        if event in BLOCKED_NET:
+            raise PermissionError("Outbound network access is disabled in sandbox.")
+        if event == "open":
+            path_arg = args[0] if len(args) > 0 else None
+            mode = args[1] if len(args) > 1 else ""
+            flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+            is_w = bool(mode and any(c in str(mode) for c in "wax+")) or bool(flags & WRITE_FLAGS)
+            _check_path(path_arg, is_write=is_w)
+        elif event in MUTATE_FS:
+            if args:
+                _check_path(args[0], is_write=True)
+        elif event in ("os.rename", "os.link", "os.symlink"):
+            if len(args) >= 2:
+                _check_path(args[0], is_write=(event == "os.rename"))
+                _check_path(args[1], is_write=True)
+        elif event in ("os.listdir", "os.scandir"):
+            if args and args[0] is not None:
+                _check_path(args[0], is_write=False)
+        elif event == "sqlite3.connect":
+            db_arg = str(args[0]) if args else ""
+            if db_arg and db_arg != ":memory:" and "mode=memory" not in db_arg:
+                clean_db = db_arg
+                if clean_db.startswith("file:"):
+                    clean_db = clean_db[5:].split("?", 1)[0]
+                if clean_db and clean_db != ":memory:":
+                    _check_path(clean_db, is_write=False)
+
+    sys.addaudithook(_audit_hook)
+    ns = {"__name__": "__main__", "__file__": os.path.join(real_workdir, "sandbox_script.py")}
+    exec(compiled, ns)
+
+_run()
+"""
 
 
 @dataclass
@@ -61,7 +173,7 @@ def run_python(
     seeded: set[str] = set()
     if workspace_root and workspace_root.is_dir():
         for src in workspace_root.rglob("*"):
-            if not src.is_file() or src.name.endswith(".extracted.txt"):
+            if src.is_symlink() or not src.is_file() or src.name.endswith(".extracted.txt"):
                 continue
             if src.stat().st_size > 25_000_000:
                 continue
@@ -72,6 +184,8 @@ def run_python(
             seeded.add(str(dst.resolve()))
 
     # Strip inherited env: no API keys, tokens, or secrets leak into child code.
+    # Thread/worker env vars keep numpy/scipy/pandas/scikit-learn fast, quiet,
+    # and strictly single-process inside the PEP 578 audit-hooked sandbox.
     mpl_dir = os.path.join(workdir, ".mplconfig")
     os.makedirs(mpl_dir, exist_ok=True)
     safe_env = {
@@ -80,9 +194,41 @@ def run_python(
         "TMPDIR": workdir,
         "MPLBACKEND": "Agg",
         "MPLCONFIGDIR": mpl_dir,
+        "JOBLIB_TEMP_FOLDER": workdir,
+        "JOBLIB_MULTIPROCESSING": "0",
+        "LOKY_MAX_CPU_COUNT": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "VECLIB_MAXIMUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
         "LANG": "C.UTF-8",
         "PYTHONIOENCODING": "utf-8",
     }
+
+    protected_roots = [str(APP_ROOT)]
+    if workspace_root is not None:
+        # Protect parent workspaces root containing other users' folders
+        protected_roots.append(str(workspace_root.resolve().parent))
+    db_env = os.environ.get("DATABASE_PATH", "").strip()
+    if db_env:
+        protected_roots.append(str(Path(db_env).resolve().parent))
+
+    cfg_json = json.dumps(
+        {
+            "workdir": workdir,
+            "app_root": str(APP_ROOT),
+            "protected_roots": protected_roots,
+            "py_prefixes": [sys.prefix, sys.base_prefix],
+        }
+    )
+    Path(workdir, ".user_code.py").write_text(code, encoding="utf-8")
+    runner_path = Path(workdir, ".runner.py")
+    runner_path.write_text(
+        _SANDBOX_BOOTSTRAP.replace("__SANDBOX_CFG__", cfg_json),
+        encoding="utf-8",
+    )
 
     preexec = None
     if sys.platform.startswith("linux"):
@@ -90,16 +236,15 @@ def run_python(
             try:
                 import resource
 
-                resource.setrlimit(resource.RLIMIT_AS, (768 * 1024 * 1024, 768 * 1024 * 1024))
+                resource.setrlimit(resource.RLIMIT_AS, (2048 * 1024 * 1024, 2048 * 1024 * 1024))
                 resource.setrlimit(resource.RLIMIT_CPU, (timeout + 2, timeout + 2))
+                resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 1024 * 1024, 64 * 1024 * 1024))
             except Exception:  # noqa: BLE001
                 pass
 
     try:
-        # Note: omit -I so installed site-packages (matplotlib, pypdf, openpyxl, etc.)
-        # inside a virtualenv or container remain importable while env stays clean.
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
+        proc = subprocess.run(  # nosec B603
+            [sys.executable, "-B", str(runner_path)],
             cwd=workdir,
             env=safe_env,
             capture_output=True,

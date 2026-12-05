@@ -21,7 +21,8 @@ __pycache__/
 .gitignore
 .pytest_cache/
 
-# Deployment docs don't need to be in the runtime image
+# Deployment docs & unit tests don't need to be in the runtime image
 deploy/
+tests/
 README.md
 LICENSE

@@ -19,6 +19,13 @@ from typing import TYPE_CHECKING
 import httpx
 from PIL import Image
 
+from .safety import (
+    SFW_NEGATIVE_PROMPT,
+    build_sfw_image_prompt,
+    check_prompt_safety,
+    normalize_raster_image,
+)
+
 if TYPE_CHECKING:
     from .ai import AIClient
     from .config import Settings
@@ -39,6 +46,55 @@ def find_ffmpeg() -> str:
         raise RuntimeError(f"ffmpeg binary not available: {exc}") from exc
 
 
+def _extract_mp4_sample_frames(video_bytes: bytes, max_frames: int = 4) -> list[bytes]:
+    """Extract up to `max_frames` JPEG frames from an MP4 buffer for Vision SFW inspection."""
+    ffmpeg = find_ffmpeg()
+    workdir = tempfile.mkdtemp(prefix="adh-vmod-")
+    try:
+        in_path = os.path.join(workdir, "clip.mp4")
+        Path(in_path).write_bytes(video_bytes)
+        frame_pattern = os.path.join(workdir, "m_%02d.jpg")
+        subprocess.run(  # nosec B603
+            [
+                ffmpeg,
+                "-y",
+                "-i",
+                in_path,
+                "-vf",
+                "fps=1,scale=640:-2",
+                "-frames:v",
+                str(max_frames),
+                frame_pattern,
+            ],
+            capture_output=True,
+            timeout=25,
+        )
+        paths = sorted(Path(workdir).glob("m_*.jpg"))
+        if not paths:
+            f1 = os.path.join(workdir, "m_01.jpg")
+            subprocess.run(  # nosec B603
+                [ffmpeg, "-y", "-i", in_path, "-frames:v", "1", "-vf", "scale=640:-2", f1],
+                capture_output=True,
+                timeout=20,
+            )
+            paths = sorted(Path(workdir).glob("m_*.jpg"))
+        return [p.read_bytes() for p in paths[:max_frames] if p.is_file() and p.stat().st_size > 256]
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+async def _verify_mp4_sfw(ai: "AIClient", video_bytes: bytes) -> bool:
+    """Decode sample frames from a generated MP4 and verify them with Vision moderation."""
+    try:
+        frames = await asyncio.to_thread(_extract_mp4_sample_frames, video_bytes)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Could not decode MP4 frames for SFW check: %s", exc)
+        return False
+    if not frames:
+        return False
+    return await ai.verify_images_sfw(frames)
+
+
 async def generate_video_mp4(
     ai: "AIClient",
     settings: "Settings",
@@ -46,37 +102,66 @@ async def generate_video_mp4(
     init_image_bytes: bytes | None = None,
 ) -> bytes:
     """Generate a playable H.264 `.mp4` video from `prompt` (and optional starting photo)."""
+    from .ai import AIError
+
     clean_prompt = prompt.strip()[:1200]
+    if init_image_bytes is not None:
+        normalized_init = normalize_raster_image(init_image_bytes)
+        if not normalized_init:
+            raise AIError("The starting photo is invalid or unreadable.")
+        init_image_bytes = normalized_init
+
+    if settings.safe_image_filter:
+        is_safe, _ = check_prompt_safety(clean_prompt)
+        if not is_safe:
+            raise AIError(
+                "18+ / NSFW video generation is disabled. Please describe a clean, safe-for-work scene."
+            )
+        if init_image_bytes is not None and not await ai.verify_images_sfw([init_image_bytes]):
+            raise AIError("18+ / NSFW photos cannot be animated.")
+
+    v_prompt = build_sfw_image_prompt(clean_prompt) if settings.safe_image_filter else clean_prompt
 
     # ── Tier 1: Pollinations Neural Video API (when POLLINATIONS_API_KEY is set) ──
     if settings.pollinations_api_key and init_image_bytes is None:
         try:
-            encoded = urllib.parse.quote(clean_prompt, safe="")
+            encoded = urllib.parse.quote(v_prompt, safe="")
             v_model = settings.video_model or "ltx-2"
-            url = f"https://gen.pollinations.ai/video/{encoded}?model={v_model}&duration=5"
+            safe_q = "&safe=true" if settings.safe_image_filter else ""
+            url = f"https://gen.pollinations.ai/video/{encoded}?model={v_model}&duration=5{safe_q}"
             headers = {
                 "Authorization": f"Bearer {settings.pollinations_api_key}",
-                "User-Agent": "ADHITHIYA-TelegramBot/2.0",
+                "User-Agent": "ADHITHIYA-TelegramBot/2.1",
             }
+            if settings.safe_image_filter:
+                headers["Pollinations-Safe"] = "true,nsfw,sexual,violence"
             async with httpx.AsyncClient(timeout=150, follow_redirects=True, headers=headers) as http:
                 resp = await http.get(url)
                 resp.raise_for_status()
                 if resp.content and len(resp.content) > 5000:
-                    return resp.content
+                    if not settings.safe_image_filter or await _verify_mp4_sfw(ai, resp.content):
+                        return resp.content
+                    log.warning("Blocked 18+/NSFW MP4 from Pollinations video API; falling back")
         except Exception as exc:  # noqa: BLE001
             log.warning("Pollinations neural video unavailable (%s); falling back", exc)
 
     # ── Tier 2: Hugging Face ZeroGPU Wan 2.2 (when HF_TOKEN is set) ───────────
     if settings.hf_token:
         try:
-            clip = await _try_hf_wan_video(ai, settings.hf_token, clean_prompt, init_image_bytes)
+            clip = await _try_hf_wan_video(
+                ai, settings.hf_token, v_prompt, init_image_bytes, safe=settings.safe_image_filter
+            )
             if clip:
-                return clip
+                if not settings.safe_image_filter or await _verify_mp4_sfw(ai, clip):
+                    return clip
+                log.warning("Blocked 18+/NSFW MP4 from HF Wan 2.2; falling back to moderated engine")
+        except AIError:
+            raise
         except Exception as exc:  # noqa: BLE001
             log.warning("HF ZeroGPU video unavailable (%s); falling back to cinematic engine", exc)
 
     # ── Tier 3: Guaranteed Keyless Multi-Shot AI Cinematic Video (FLUX + FFmpeg) ──
-    return await _build_cinematic_mp4(ai, clean_prompt, init_image_bytes=init_image_bytes)
+    return await _build_cinematic_mp4(ai, settings, clean_prompt, init_image_bytes=init_image_bytes)
 
 
 async def _try_hf_wan_video(
@@ -84,6 +169,8 @@ async def _try_hf_wan_video(
     hf_token: str,
     prompt: str,
     init_image_bytes: bytes | None,
+    *,
+    safe: bool = True,
 ) -> bytes | None:
     """Best-effort call to Wan 2.2 ZeroGPU Space via Gradio HTTP API."""
     space_base = "https://zerogpu-aoti-wan2-2-fp8da-aoti-faster.hf.space"
@@ -91,6 +178,12 @@ async def _try_hf_wan_video(
     if init_image_bytes is None:
         frames = await ai.generate_image(prompt, count=1, width=832, height=480)
         init_image_bytes = frames[0]
+
+    neg_prompt = (
+        f"blurry, low quality, distorted, {SFW_NEGATIVE_PROMPT}"
+        if safe
+        else "blurry, low quality, distorted"
+    )
 
     async with httpx.AsyncClient(timeout=120, follow_redirects=True, headers=headers) as http:
         up = await http.post(
@@ -105,7 +198,7 @@ async def _try_hf_wan_video(
                 {"path": uploaded_path, "meta": {"_type": "gradio.FileData"}},
                 prompt,
                 6,
-                "blurry, low quality, distorted",
+                neg_prompt,
                 3.5,
                 1.0,
                 1.0,
@@ -139,10 +232,13 @@ async def _try_hf_wan_video(
 
 async def _build_cinematic_mp4(
     ai: "AIClient",
+    settings: "Settings",
     prompt: str,
     init_image_bytes: bytes | None = None,
 ) -> bytes:
     """Render a smooth 30fps 1280x720 H.264 MP4 from 3 AI cinematic keyframes."""
+    from .ai import AIError
+
     shot_prompts = [
         f"{prompt}, wide cinematic establishing shot, atmospheric lighting, ultra detailed, 16:9 film still",
         f"{prompt}, dynamic medium action angle, rich motion energy, dramatic depth of field, 16:9 film still",
@@ -152,22 +248,48 @@ async def _build_cinematic_mp4(
     if init_image_bytes is not None:
         # Photo-to-video: start from the user's photo + 2 AI continuation frames
         gen_tasks = [
-            ai.generate_image(shot_prompts[1], count=1, width=1280, height=720),
-            ai.generate_image(shot_prompts[2], count=1, width=1280, height=720),
+            ai.generate_image(shot_prompts[1], count=1, width=1280, height=720, verify_sfw=False),
+            ai.generate_image(shot_prompts[2], count=1, width=1280, height=720, verify_sfw=False),
         ]
         results = await asyncio.gather(*gen_tasks, return_exceptions=True)
+        ai_frames = [res[0] for res in results if isinstance(res, list) and res]
+        if settings.safe_image_filter and ai_frames and not await ai.verify_images_sfw(ai_frames):
+            # Re-render individually with strict per-frame Vision SFW verification
+            strict_results = await asyncio.gather(
+                ai.generate_image(shot_prompts[1], count=1, width=1280, height=720, verify_sfw=True),
+                ai.generate_image(shot_prompts[2], count=1, width=1280, height=720, verify_sfw=True),
+                return_exceptions=True,
+            )
+            ai_frames = [res[0] for res in strict_results if isinstance(res, list) and res]
+            if not ai_frames:
+                raise AIError(
+                    "Generated video frames were blocked by the 18+ safety filter. "
+                    "Please try a clearer, family-friendly description."
+                )
         raw_frames = [init_image_bytes]
-        for res in results:
-            if isinstance(res, list) and res:
-                raw_frames.append(res[0])
-            else:
-                raw_frames.append(init_image_bytes)
+        for idx in range(2):
+            raw_frames.append(ai_frames[idx] if idx < len(ai_frames) else init_image_bytes)
     else:
         gen_tasks = [
-            ai.generate_image(sp, count=1, width=1280, height=720) for sp in shot_prompts
+            ai.generate_image(sp, count=1, width=1280, height=720, verify_sfw=False)
+            for sp in shot_prompts
         ]
         results = await asyncio.gather(*gen_tasks, return_exceptions=True)
         raw_frames = [res[0] for res in results if isinstance(res, list) and res]
+        if settings.safe_image_filter and raw_frames and not await ai.verify_images_sfw(raw_frames):
+            strict_results = await asyncio.gather(
+                *(
+                    ai.generate_image(sp, count=1, width=1280, height=720, verify_sfw=True)
+                    for sp in shot_prompts
+                ),
+                return_exceptions=True,
+            )
+            raw_frames = [res[0] for res in strict_results if isinstance(res, list) and res]
+            if not raw_frames:
+                raise AIError(
+                    "Generated video frames were blocked by the 18+ safety filter. "
+                    "Please try a clearer, family-friendly description."
+                )
         if not raw_frames:
             raise RuntimeError("Could not generate keyframes for video.")
         while len(raw_frames) < 3:

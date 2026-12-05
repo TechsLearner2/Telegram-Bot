@@ -38,6 +38,7 @@ SQLITE_EXTS = {".sqlite", ".sqlite3", ".db"}
 MAX_ARCHIVE_MEMBER_BYTES = 2_500_000
 MAX_ARCHIVE_TOTAL_BYTES = 12_000_000
 MAX_ARCHIVE_MEMBERS = 80
+MAX_ARCHIVE_DEPTH = 2
 
 
 @dataclass
@@ -49,7 +50,13 @@ class ExtractedFile:
     image_data_url: str | None = None
 
 
-def extract_file(data: bytes, filename: str, mime_type: str | None = None) -> ExtractedFile:
+def extract_file(
+    data: bytes,
+    filename: str,
+    mime_type: str | None = None,
+    *,
+    _depth: int = 0,
+) -> ExtractedFile:
     """Parse `data` according to extension/MIME/magic bytes and return ExtractedFile."""
     safe_name = Path(filename or "upload.bin").name
     lower_name = safe_name.lower()
@@ -134,7 +141,14 @@ def extract_file(data: bytes, filename: str, mime_type: str | None = None) -> Ex
         or lower_name.endswith((".tar.gz", ".tar.bz2", ".tar.xz"))
         or zipfile.is_zipfile(io.BytesIO(data))
     ):
-        text, count = _extract_archive(data, safe_name)
+        if _depth >= MAX_ARCHIVE_DEPTH:
+            return ExtractedFile(
+                kind="text",
+                filename=safe_name,
+                summary=f"Nested archive '{safe_name}' (skipped beyond depth {MAX_ARCHIVE_DEPTH})",
+                full_text=f"[Nested archive '{safe_name}' not expanded beyond depth {MAX_ARCHIVE_DEPTH}]",
+            )
+        text, count = _extract_archive(data, safe_name, _depth=_depth)
         return ExtractedFile(
             kind="text",
             filename=safe_name,
@@ -379,30 +393,37 @@ def _extract_sqlite(data: bytes) -> str:
         tmp.write(data)
         tmp.close()
         conn = sqlite3.connect(f"file:{tmp.name}?mode=ro", uri=True)
-        cur = conn.cursor()
-        tables = [
-            r[0]
-            for r in cur.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-            ).fetchall()
-        ]
-        lines = [f"Tables ({len(tables)}): {', '.join(tables) or 'none'}"]
-        for tbl in tables[:20]:
-            cnt = cur.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
-            cols = [c[1] for c in cur.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
-            lines.append(f"\n=== Table: {tbl} ({cnt:,} rows) ===\nColumns: {', '.join(cols)}")
-            sample = cur.execute(f'SELECT * FROM "{tbl}" LIMIT 10').fetchall()
-            for row in sample:
-                lines.append("  " + " | ".join(repr(v) for v in row))
-        conn.close()
-        return "\n".join(lines)
+        try:
+            conn.execute("PRAGMA trusted_schema = OFF")
+            conn.execute("PRAGMA query_only = ON")
+            cur = conn.cursor()
+            tables = [
+                r[0]
+                for r in cur.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                ).fetchall()
+            ]
+            lines = [f"Tables ({len(tables)}): {', '.join(tables) or 'none'}"]
+            for tbl in tables[:20]:
+                # SQLite identifiers cannot be bound via `?`; double-quote escaping (`""`) +
+                # `mode=ro` + `trusted_schema=OFF` prevents identifier breakout & trigger execution.
+                safe_tbl = str(tbl).replace('"', '""')
+                cnt = cur.execute(f'SELECT COUNT(*) FROM "{safe_tbl}"').fetchone()[0]  # nosec B608
+                cols = [c[1] for c in cur.execute(f'PRAGMA table_info("{safe_tbl}")').fetchall()]
+                lines.append(f"\n=== Table: {tbl} ({cnt:,} rows) ===\nColumns: {', '.join(cols)}")
+                sample = cur.execute(f'SELECT * FROM "{safe_tbl}" LIMIT 10').fetchall()  # nosec B608
+                for row in sample:
+                    lines.append("  " + " | ".join(repr(v) for v in row))
+            return "\n".join(lines)
+        finally:
+            conn.close()
     except Exception as exc:  # noqa: BLE001
         return f"(Could not inspect SQLite DB: {exc})"
     finally:
         Path(tmp.name).unlink(missing_ok=True)
 
 
-def _extract_archive(data: bytes, filename: str) -> tuple[str, int]:
+def _extract_archive(data: bytes, filename: str, *, _depth: int = 0) -> tuple[str, int]:
     manifest: list[str] = ["=== Archive File Tree ==="]
     extracted_parts: list[str] = []
     total_bytes = 0
@@ -419,12 +440,25 @@ def _extract_archive(data: bytes, filename: str) -> tuple[str, int]:
                     manifest.append(f"- {info.filename} ({info.file_size:,} bytes)")
                     if (
                         info.file_size <= MAX_ARCHIVE_MEMBER_BYTES
-                        and total_bytes + info.file_size <= MAX_ARCHIVE_TOTAL_BYTES
+                        and total_bytes < MAX_ARCHIVE_TOTAL_BYTES
                         and not info.filename.startswith("__MACOSX/")
                     ):
-                        raw = zf.read(info.filename)
+                        budget = min(MAX_ARCHIVE_MEMBER_BYTES, MAX_ARCHIVE_TOTAL_BYTES - total_bytes)
+                        try:
+                            with zf.open(info) as member_stream:
+                                raw = member_stream.read(budget + 1)
+                        except zipfile.BadZipFile:
+                            extracted_parts.append(
+                                f"=== [Archive Member: {info.filename}] ===\n[skipped: corrupted or spoofed zip header]"
+                            )
+                            continue
+                        if len(raw) > budget:
+                            extracted_parts.append(
+                                f"=== [Archive Member: {info.filename}] ===\n[skipped: exceeds safe decompression limit]"
+                            )
+                            continue
                         total_bytes += len(raw)
-                        sub = extract_file(raw, Path(info.filename).name)
+                        sub = extract_file(raw, Path(info.filename).name, _depth=_depth + 1)
                         if sub.kind == "text" and sub.full_text.strip():
                             snippet = sub.full_text[:6000]
                             if len(sub.full_text) > 6000:
@@ -438,12 +472,18 @@ def _extract_archive(data: bytes, filename: str) -> tuple[str, int]:
                     if not m.isfile():
                         continue
                     manifest.append(f"- {m.name} ({m.size:,} bytes)")
-                    if m.size <= MAX_ARCHIVE_MEMBER_BYTES and total_bytes + m.size <= MAX_ARCHIVE_TOTAL_BYTES:
+                    if m.size <= MAX_ARCHIVE_MEMBER_BYTES and total_bytes < MAX_ARCHIVE_TOTAL_BYTES:
                         fobj = tf.extractfile(m)
                         if fobj:
-                            raw = fobj.read()
+                            budget = min(MAX_ARCHIVE_MEMBER_BYTES, MAX_ARCHIVE_TOTAL_BYTES - total_bytes)
+                            raw = fobj.read(budget + 1)
+                            if len(raw) > budget:
+                                extracted_parts.append(
+                                    f"=== [Archive Member: {m.name}] ===\n[skipped: exceeds safe decompression limit]"
+                                )
+                                continue
                             total_bytes += len(raw)
-                            sub = extract_file(raw, Path(m.name).name)
+                            sub = extract_file(raw, Path(m.name).name, _depth=_depth + 1)
                             if sub.kind == "text" and sub.full_text.strip():
                                 snippet = sub.full_text[:6000]
                                 extracted_parts.append(f"=== [Archive Member: {m.name}] ===\n{snippet}")

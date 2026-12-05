@@ -64,6 +64,7 @@ async def diag(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"Chat model: `{settings.chat_model}`\n"
         f"Video model: `{settings.video_model}`\n"
         f"Image model: `{settings.image_model}`\n"
+        f"18+ SFW filter: `{'enabled' if settings.safe_image_filter else 'disabled'}`\n"
         f"STT model: `{settings.transcribe_model}`\n"
         f"Chat endpoint: `{settings.openai_base_url or 'https://openrouter.ai/api/v1'}`\n"
         f"History: `{history_desc}`\n"

@@ -20,9 +20,21 @@ class RateLimiter:
         if not self.enabled:
             return True
         now = time.monotonic()
-        events = self._events[user_id]
-        while events and now - events[0] > self.window:
-            events.popleft()
+        events = self._events.get(user_id)
+        if events is not None:
+            while events and now - events[0] > self.window:
+                events.popleft()
+            if not events:
+                self._events.pop(user_id, None)
+                events = None
+        if events is None:
+            if len(self._events) >= 10_000:
+                stale = [
+                    uid for uid, dq in self._events.items() if not dq or now - dq[-1] > self.window
+                ]
+                for uid in stale:
+                    self._events.pop(uid, None)
+            events = self._events[user_id]
         if len(events) >= self.max_events:
             return False
         events.append(now)

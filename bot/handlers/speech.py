@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 
-from telegram import Update
+from telegram import InputFile, Update
 from telegram.ext import ContextTypes
 
 from ..ai import AIError
@@ -49,23 +49,34 @@ async def send_spoken(
     except Exception:  # noqa: BLE001
         log.exception("TTS failed unexpectedly")
         return False
-    await message.reply_voice(voice=audio)
+    from ..ai import ensure_telegram_voice_ogg
+
+    voice_bytes, filename = await ensure_telegram_voice_ogg(audio)
+    upload = InputFile(voice_bytes, filename=filename)
+    reply_id = message.message_id if reply_to else None
+    if filename.endswith(".ogg"):
+        await message.reply_voice(voice=upload, reply_to_message_id=reply_id)
+    else:
+        # Graceful fallback for provider output that FFmpeg could not convert.
+        await message.reply_audio(audio=upload, reply_to_message_id=reply_id)
     return True
 
 
 async def speak_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """'🔊 Speak' inline button: re-speak a stored reply."""
+    """'🔊 Speak' inline button: re-speak a stored reply belonging to the caller."""
     query = update.callback_query
-    if query is None or not query.data:
+    user = update.effective_user
+    if query is None or not query.data or user is None:
         return
     try:
-        _, msg_id = query.data.split(":", 1)
+        _, raw_id = query.data.split(":", 1)
+        msg_id = int(raw_id)
     except ValueError:
         await query.answer("Nothing to speak.")
         return
 
     services = get_services()
-    original = services.db.get_bot_message(int(msg_id))
+    original = services.db.get_bot_message(msg_id, user_id=user.id)
     if not original:
         await query.answer("That reply is no longer in memory.", show_alert=False)
         return
