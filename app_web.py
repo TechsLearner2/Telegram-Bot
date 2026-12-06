@@ -2,7 +2,7 @@
 as the TG bot. Runs inside the SAME Render service: one process, two doors.
 - Reuses the bot's env: OPENAI_API_KEY / OPENAI_BASE_URL / AI_CHAT_MODEL
 - Injects BRAIN.md (repo root) so web and TG share one memory snapshot
-- Passcode gate: X-Token header (WARCHAT_CODE or the runtime BOT_PASSCODE)
+- Public access: chat, history, and media endpoints have no authentication gate
 - Store: data/warchat_messages.json (separate from the bot's SQLite)"""
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import json
 import logging
 import os
 import re
-import secrets
 import threading
 import time
 import uuid
@@ -20,17 +19,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-# Read only process-level secrets before bot.config loads the checked-in .env preset.
-# A missing runtime code must never fall back to a passcode published in source.
-_ACCESS_CODE = os.environ.get("WARCHAT_CODE") or os.environ.get("BOT_PASSCODE") or ""
-
 settings = importlib.import_module("bot.config").settings
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 MEDIA = DATA / "media"
 STORE = DATA / "warchat_messages.json"
-CODE = _ACCESS_CODE
 log = logging.getLogger("warchat")
 _lock = threading.Lock()
 
@@ -139,12 +133,6 @@ class WarchatH(BaseHTTPRequestHandler):
         self._hdr(code)
         self.wfile.write(json.dumps(obj).encode())
 
-    def auth(self, h, query_token=''):
-        if not CODE:
-            return False
-        supplied = h.get('X-Token', '') or query_token
-        return secrets.compare_digest(supplied.encode('utf-8'), CODE.encode('utf-8'))
-
     def do_GET(self):
         u = urlparse(self.path)
         if u.path in ('/', '/index.html'):
@@ -153,7 +141,6 @@ class WarchatH(BaseHTTPRequestHandler):
         if u.path == '/health':
             self._hdr(200, 'text/plain'); self.wfile.write(b'ADHITHIYA is awake'); return
         if u.path == '/api/poll':
-            if not self.auth(self.headers): return self._json({'err': 'unauth'}, 401)
             try:
                 since = max(0, int(parse_qs(u.query).get('since', ['0'])[0]))
             except (TypeError, ValueError):
@@ -163,8 +150,6 @@ class WarchatH(BaseHTTPRequestHandler):
             out = [m for m in msgs if m['id'] > since]
             self._json({'messages': out[-200:], 'now': int(time.time())}); return
         if u.path.startswith('/media/'):
-            query_token = parse_qs(u.query).get('t', [''])[0]
-            if not self.auth(self.headers, query_token): return self._json({'err': 'unauth'}, 401)
             fn = os.path.basename(u.path)
             p = MEDIA / fn
             if not p.is_file(): return self._json({'err': 'nofile'}, 404)
@@ -177,7 +162,6 @@ class WarchatH(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
-        if not self.auth(self.headers): return self._json({'err': 'unauth'}, 401)
         try:
             n = int(self.headers.get('Content-Length', '0'))
         except ValueError:
@@ -237,7 +221,6 @@ def serve(port: int):
     os.makedirs(MEDIA, exist_ok=True)
     if not STORE.exists():
         save_msgs([])
-    if not CODE:
-        log.error("WAR CHAT is locked: set WARCHAT_CODE or BOT_PASSCODE in the service environment")
-    print(f"WAR CHAT web door on 0.0.0.0:{port} — same brain as the TG bot")
+    log.warning("WAR CHAT is public: chat, history, and media endpoints require no authentication")
+    print(f"WAR CHAT public web door on 0.0.0.0:{port} — same brain as the TG bot")
     ThreadingHTTPServer(('0.0.0.0', port), WarchatH).serve_forever()

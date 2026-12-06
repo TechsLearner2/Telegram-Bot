@@ -1,6 +1,9 @@
 """Central configuration, loaded from environment variables / .env."""
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -77,12 +80,37 @@ def _get_id_list(name: str) -> list[int]:
     return ids
 
 
+def _lab_access_code_hash() -> str:
+    """Hash a sufficiently long lab secret without retaining its cleartext."""
+    raw = (os.getenv("LAB_ACCESS_CODE", "") or "").strip()
+    if len(raw) < 32:
+        return ""
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _lab_totp_secret() -> str:
+    """Load a valid, sufficiently long base32 TOTP secret without padding."""
+    raw = (os.getenv("LAB_TOTP_SECRET", "") or "").replace(" ", "").strip().upper().rstrip("=")
+    if not raw:
+        return ""
+    padded = raw + "=" * ((8 - len(raw) % 8) % 8)
+    try:
+        decoded = base64.b32decode(padded, casefold=True)
+    except (binascii.Error, ValueError):
+        return ""
+    return raw if len(decoded) >= 16 else ""
+
+
 @dataclass(frozen=True)
 class Settings:
     telegram_token: str = (os.getenv("TELEGRAM_BOT_TOKEN", "") or os.getenv("TG_TOKEN", "")).strip()
     admin_ids: tuple[int, ...] = field(
         default_factory=lambda: tuple(_get_id_list("ADMIN_IDS") or _get_id_list("OWNER_ID"))
     )
+    # Lab mode uses one exact owner ID and a 32+ character access code; never commit the code.
+    lab_owner_id: int = max(0, _get_int("LAB_OWNER_ID", 0))
+    lab_access_code_hash: str = field(default_factory=_lab_access_code_hash, repr=False)
+    lab_totp_secret: str = field(default_factory=_lab_totp_secret, repr=False)
 
     # ── Passcode lock & breach protection ──────────────────
     # Set BOT_PASSCODE in Render Environment (never in git) to lock the bot.

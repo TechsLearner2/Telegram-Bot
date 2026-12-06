@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from bot import lab
-from bot.config import Settings
+from bot.config import Settings, _lab_access_code_hash, _lab_totp_secret
+from telegram.ext import ApplicationHandlerStop
 from bot.tools import Toolbox
 
 
@@ -19,7 +22,7 @@ def _update(user_id: int = 7, chat_type: str = "private", message_id: int = 90) 
         reply_text=AsyncMock(return_value=SimpleNamespace(message_id=message_id + 1, chat_id=user_id)),
     )
     return SimpleNamespace(
-        effective_user=SimpleNamespace(id=user_id),
+        effective_user=SimpleNamespace(id=user_id, username="owner", first_name="Owner"),
         effective_chat=SimpleNamespace(id=user_id, type=chat_type),
         effective_message=message,
         callback_query=None,
@@ -28,9 +31,40 @@ def _update(user_id: int = 7, chat_type: str = "private", message_id: int = 90) 
 
 def _services() -> SimpleNamespace:
     return SimpleNamespace(
-        settings=SimpleNamespace(admin_ids=(7,), max_input_chars=0),
-        db=SimpleNamespace(list_owner_ids=lambda: []),
+        settings=SimpleNamespace(
+            admin_ids=(7,),
+            lab_owner_id=7,
+            lab_access_code_hash=hashlib.sha256(b"x" * 32).hexdigest(),
+            lab_totp_secret=base64.b32encode(b"0123456789abcdef").decode().rstrip("="),
+            max_input_chars=0,
+        ),
+        db=SimpleNamespace(
+            list_owner_ids=lambda: [],
+            log_breach=lambda *args: None,
+            recent_breaches=lambda limit: [],
+            should_send_alert=lambda user_id, cooldown_seconds: True,
+        ),
     )
+
+
+def test_lab_secret_requires_long_runtime_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAB_ACCESS_CODE", "short")
+    assert _lab_access_code_hash() == ""
+    secret = "s" * 32
+    monkeypatch.setenv("LAB_ACCESS_CODE", secret)
+    assert _lab_access_code_hash() == hashlib.sha256(secret.encode()).hexdigest()
+    totp = base64.b32encode(b"0123456789abcdef").decode().rstrip("=")
+    monkeypatch.setenv("LAB_TOTP_SECRET", totp)
+    assert _lab_totp_secret() == totp
+    monkeypatch.setenv("LAB_TOTP_SECRET", "not-base32!?" )
+    assert _lab_totp_secret() == ""
+
+
+def test_google_authenticator_totp_rfc_vector() -> None:
+    secret = base64.b32encode(b"12345678901234567890").decode().rstrip("=")
+    assert lab.verify_totp(secret, "287082", at_time=59, window=0)
+    assert not lab.verify_totp(secret, "287083", at_time=59, window=0)
+    assert not lab.verify_totp(secret, "12x456", at_time=59, window=0)
 
 
 def test_lab_authorization_and_private_scope(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -48,6 +82,81 @@ def test_lab_history_is_volatile_and_bounded() -> None:
     assert lab.history(context)[0]["content"] == "prompt-4"
     lab.clear(context)
     assert lab.history(context) == []
+
+
+@pytest.mark.asyncio
+async def test_both_access_factors_are_consumed_before_normal_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lab, "get_services", _services)
+    monkeypatch.setattr(lab, "verify_totp", lambda secret, code: code == "123456")
+    update = _update()
+    update.effective_message.text = "x" * 32
+    update.effective_message.delete = AsyncMock()
+    context = SimpleNamespace(
+        user_data={
+            lab.CHALLENGE_UNTIL: lab.time.time() + 60,
+            lab.CHALLENGE_STEP: "access_code",
+        },
+        application=SimpleNamespace(bot_data={}),
+        bot=SimpleNamespace(
+            send_message=AsyncMock(return_value=SimpleNamespace(message_id=101, chat_id=7)),
+            delete_message=AsyncMock(),
+        ),
+    )
+    with pytest.raises(ApplicationHandlerStop):
+        await lab.guard(update, context)
+    update.effective_message.delete.assert_awaited_once()
+    assert context.user_data[lab.CHALLENGE_STEP] == "totp"
+    assert lab.PENDING_MESSAGE not in context.user_data
+    assert lab.MODE_UNTIL not in context.user_data
+
+    totp_update = _update(message_id=102)
+    totp_update.effective_message.text = "123456"
+    totp_update.effective_message.delete = AsyncMock()
+    with pytest.raises(ApplicationHandlerStop):
+        await lab.guard(totp_update, context)
+    totp_update.effective_message.delete.assert_awaited_once()
+    assert lab.CHALLENGE_UNTIL not in context.user_data
+    assert lab.CHALLENGE_STEP not in context.user_data
+    assert context.user_data[lab.PENDING_MESSAGE] == 101
+    assert lab.MODE_UNTIL not in context.user_data
+    tasks = tuple(context.application.bot_data.get("_lab_tasks", ()))
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_wrong_codes_are_rate_limited(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lab, "get_services", _services)
+    context = SimpleNamespace(
+        user_data={},
+        application=SimpleNamespace(bot_data={}),
+        bot=SimpleNamespace(
+            send_message=AsyncMock(return_value=SimpleNamespace(message_id=101, chat_id=7)),
+            delete_message=AsyncMock(),
+        ),
+    )
+    for attempt in range(lab.MAX_CODE_ATTEMPTS):
+        update = _update(message_id=100 + attempt)
+        update.effective_message.text = "incorrect-code"
+        update.effective_message.delete = AsyncMock()
+        context.user_data[lab.CHALLENGE_UNTIL] = lab.time.time() + 60
+        with pytest.raises(ApplicationHandlerStop):
+            await lab.guard(update, context)
+        update.effective_message.delete.assert_awaited_once()
+    assert lab.CHALLENGE_LOCK_UNTIL in context.user_data
+    assert lab.CHALLENGE_UNTIL not in context.user_data
+    alerts = [
+        call.kwargs.get("text", "")
+        for call in context.bot.send_message.await_args_list
+        if "LAB SECURITY ALERT" in call.kwargs.get("text", "")
+    ]
+    assert len(alerts) == 1
+    assert "incorrect-code" not in alerts[0]
+    tasks = tuple(context.application.bot_data.get("_lab_tasks", ()))
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -111,7 +220,7 @@ async def test_lab_chat_uses_ephemeral_tool_limited_path(monkeypatch: pytest.Mon
     ai = SimpleNamespace(chat=AsyncMock(return_value="Use a local training target only."))
     db = SimpleNamespace(touch_user=AsyncMock(), add_message=AsyncMock(), add_daily_usage=AsyncMock())
     services = SimpleNamespace(
-        settings=SimpleNamespace(max_input_chars=0, admin_ids=(7,)),
+        settings=SimpleNamespace(max_input_chars=0, admin_ids=(7,), lab_owner_id=7),
         rate_limiter=SimpleNamespace(is_allowed=lambda _: True),
         db=db,
         ai=ai,
