@@ -226,6 +226,8 @@ class AIClient:
         send_message: Optional[Callable[[str], Awaitable[None]]] = None,
         send_document: Optional[Callable[[str], Awaitable[None]]] = None,
         user_id: int | None = None,
+        allowed_tools: set[str] | None = None,
+        privacy_mode: bool = False,
     ) -> str:
         messages: list[dict[str, Any]] = []
         if system_prompt.strip():
@@ -242,13 +244,25 @@ class AIClient:
             user_content = prompt
         messages.append({"role": "user", "content": user_content})
 
-        toolbox = Toolbox(self.settings, user_id=user_id, origin_prompt=prompt)
+        toolbox = Toolbox(
+            self.settings,
+            user_id=user_id,
+            origin_prompt=prompt,
+            allowed_tools=allowed_tools,
+            privacy_mode=privacy_mode,
+        )
         schemas = [] if image_data_url else toolbox.schemas()
         primary_model = self.settings.agent_planner_model or self.settings.chat_model
         candidates = self._candidate_models(primary_model, vision=bool(image_data_url))
         model_idx = 0
         last_error: Exception | None = None
         shrunk_once = False
+
+        def request_error(exc: Exception) -> AIError:
+            if privacy_mode:
+                log.warning("Private AI request failed (%s)", type(exc).__name__)
+                return AIError("The AI service could not complete this private request.")
+            return self._as_user_error(exc)
 
         for _round in range(self.settings.max_tool_rounds):
             model = candidates[min(model_idx, len(candidates) - 1)]
@@ -268,26 +282,32 @@ class AIClient:
 
                 # Hard auth / privacy policy errors shouldn't waste retries
                 if "401" in err_lower or "data policy" in err_lower:
-                    raise self._as_user_error(exc) from exc
+                    raise request_error(exc) from exc
 
                 # 1. Strip tools if rejected by current model
                 if schemas and any(
                     k in err_lower
                     for k in ("tool", "function", "schema", "400", "422", "unrecognized", "endpoints found")
                 ):
-                    log.warning("Retrying without tool schemas on %s (%s)", model, exc)
+                    if privacy_mode:
+                        log.warning("Private chat retrying without tool schemas on %s", model)
+                    else:
+                        log.warning("Retrying without tool schemas on %s (%s)", model, exc)
                     schemas = []
                     continue
 
                 # 2. Cascade to next OpenRouter free model on 429 / 502 / 503 / 404 / timeout
                 if model_idx + 1 < len(candidates):
                     model_idx += 1
-                    log.warning(
-                        "Model %s unavailable (%s); failing over to %s",
-                        model,
-                        exc,
-                        candidates[model_idx],
-                    )
+                    if privacy_mode:
+                        log.warning("Private chat model %s unavailable; failing over", model)
+                    else:
+                        log.warning(
+                            "Model %s unavailable (%s); failing over to %s",
+                            model,
+                            exc,
+                            candidates[model_idx],
+                        )
                     continue
 
                 # 3. Shrink oversized text payload once if needed
@@ -305,7 +325,7 @@ class AIClient:
                     )
                     continue
 
-                raise self._as_user_error(exc) from exc
+                raise request_error(exc) from exc
 
             choices = getattr(response, "choices", None) or []
             if not choices:
@@ -354,7 +374,10 @@ class AIClient:
                     send_message=send_message,
                     send_document=send_document,
                 )
-                log.info("Tool %s → %s", tc.function.name, result[:120])
+                if privacy_mode:
+                    log.info("Private-mode tool executed: %s", tc.function.name)
+                else:
+                    log.info("Tool %s → %s", tc.function.name, result[:120])
                 return tc.id, result
 
             if self.settings.parallel_tools and len(tool_calls) > 1:
@@ -365,7 +388,7 @@ class AIClient:
                 messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
 
         if last_error is not None:
-            raise self._as_user_error(last_error) from last_error
+            raise request_error(last_error) from last_error
         raise AIError("Reached maximum tool steps — try a more direct request.")
 
     @staticmethod

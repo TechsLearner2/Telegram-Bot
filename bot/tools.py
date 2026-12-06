@@ -574,10 +574,14 @@ class Toolbox:
         user_id: int | None = None,
         *,
         origin_prompt: str = "",
+        allowed_tools: set[str] | None = None,
+        privacy_mode: bool = False,
     ) -> None:
         self.settings = settings
         self.user_id = user_id
         self.origin_prompt = origin_prompt or ""
+        self.allowed_tools = set(allowed_tools) if allowed_tools is not None else None
+        self.privacy_mode = privacy_mode
         self._workspace = None
         self._google = None
         self._images_generated: int = 0
@@ -638,7 +642,10 @@ class Toolbox:
     def schemas(self) -> list[dict[str, Any]]:
         if not self.settings.tools_enabled:
             return []
-        schemas = list(TOOL_SCHEMAS)
+        schemas = [
+            schema for schema in TOOL_SCHEMAS
+            if self.allowed_tools is None or schema["function"]["name"] in self.allowed_tools
+        ]
         if self.user_id is None or not self.settings.workspace_enabled:
             schemas = [s for s in schemas if not s["function"]["name"].startswith("workspace_")]
         if self.google is not None:
@@ -653,6 +660,10 @@ class Toolbox:
         send_document: Optional[Callable[[str, str], Awaitable[None]]] = None,
     ) -> str:
         """Run one tool call and return its result as text for the model."""
+        if not self.settings.tools_enabled:
+            return "Tool execution is disabled by bot configuration."
+        if self.allowed_tools is not None and name not in self.allowed_tools:
+            return "This tool is disabled in the current restricted mode."
         try:
             if name == "calculate":
                 return safe_calculate(str(arguments.get("expression", "")))
@@ -689,9 +700,15 @@ class Toolbox:
                 return await self.google.execute(name, arguments)
             return f"Unknown tool: {name}"
         except httpx.HTTPStatusError as exc:
+            if self.privacy_mode:
+                log.warning("Private tool %s failed with HTTP status %s", name, exc.response.status_code)
+                return f"Tool '{name}' could not complete the request."
             log.warning("Tool %s HTTP error: %s", name, exc)
             return f"Tool '{name}' failed with HTTP {exc.response.status_code}."
         except Exception as exc:  # noqa: BLE001
+            if self.privacy_mode:
+                log.warning("Private tool %s failed (%s)", name, type(exc).__name__)
+                return f"Tool '{name}' could not complete the request."
             log.exception("Tool %s failed", name)
             return f"Tool '{name}' failed: {exc}"
 

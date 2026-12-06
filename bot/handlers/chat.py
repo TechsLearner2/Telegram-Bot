@@ -10,6 +10,7 @@ from telegram.ext import ContextTypes
 
 from ..ai import AIError
 from ..deps import get_services
+from .. import lab
 from ..memory import load_context, maybe_compress
 from ..util import message_context, photo_data_url, reply
 from .files import make_delivery_callbacks
@@ -68,6 +69,14 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     text = message.text.strip()
     if not text:
+        return
+
+    if lab.is_active(context, update):
+        await lab.text_message(update, context)
+        return
+    if lab.consume_expired(context):
+        lab.track_input(update, context)
+        await lab.ephemeral_reply(update, context, "Lab mode expired; that message was not processed. Use /lab to opt in again.")
         return
 
     services.db.touch_user(user.id, user.username, user.first_name, user.language_code)
