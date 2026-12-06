@@ -20,6 +20,7 @@ from .ai import AIClient
 from .config import settings
 from .deps import Services, set_services
 from .handlers import admin, auth, chat, commands, files, images, speech, videos, voice
+from . import lab
 from .storage import Database
 
 log = logging.getLogger("telegram-ai-bot")
@@ -48,6 +49,20 @@ async def _post_init(application: Application) -> None:
 
 async def _error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Log unexpected update failures and give the user a safe generic response."""
+    if isinstance(update, Update) and lab.is_active(context, update):
+        error = context.error
+        if error is not None:
+            log.warning("Private lab update failed (%s)", type(error).__name__)
+        await lab.ephemeral_reply(
+            update, context, "⚠️ Something went wrong in the private lab session. Please try again."
+        )
+        return
+    if isinstance(update, Update) and lab.consume_expired(context):
+        lab.track_input(update, context)
+        await lab.ephemeral_reply(
+            update, context, "Lab mode expired; that message was not processed. Use /lab to opt in again."
+        )
+        return
     error = context.error
     if error is not None:
         log.error(
@@ -84,6 +99,9 @@ def build_application() -> Application:
     )
     application.add_error_handler(_error_handler)
 
+    # Private ethical lab guard runs before all persistent bot handlers.
+    application.add_handler(TypeHandler(Update, lab.guard), group=-2)
+
     # Zero-trust passcode gate (runs BEFORE all commands, buttons, media & chat)
     application.add_handler(TypeHandler(Update, auth.gate), group=-1)
 
@@ -97,6 +115,8 @@ def build_application() -> Application:
     application.add_handler(CommandHandler("memory", commands.memory_command))
     application.add_handler(CommandHandler("forget", commands.forget_summary))
     application.add_handler(CommandHandler("voice", speech.voice_mode_command))
+    # Intentionally hidden from the public command list/help: owner-only private lab mode.
+    application.add_handler(CommandHandler("lab", lab.command))
     application.add_handler(CommandHandler("image", images.image_command))
     application.add_handler(CommandHandler(["video", "animate"], videos.video_command))
     application.add_handler(CommandHandler(["unlock", "pass", "passcode", "login"], auth.unlock_command))
@@ -112,6 +132,7 @@ def build_application() -> Application:
     application.add_handler(CommandHandler("broadcast", admin.broadcast))
 
     # Inline buttons
+    application.add_handler(CallbackQueryHandler(lab.callback, pattern="^lab:"))
     application.add_handler(CallbackQueryHandler(commands.menu_callback, pattern="^(newchat|help)$"))
     application.add_handler(CallbackQueryHandler(images.again_callback, pattern="^again:"))
     application.add_handler(CallbackQueryHandler(videos.video_again_callback, pattern="^vagain:"))

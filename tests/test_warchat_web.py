@@ -33,7 +33,6 @@ def _request(server: ThreadingHTTPServer, path: str, *, token: str | None = None
 
 
 def _server(tmp_path, monkeypatch):
-    monkeypatch.setattr(app_web, "CODE", "test-passcode")
     data = tmp_path / "data"
     media = data / "media"
     media.mkdir(parents=True)
@@ -47,14 +46,11 @@ def _server(tmp_path, monkeypatch):
     return server
 
 
-def test_poll_requires_passcode_and_returns_messages(tmp_path, monkeypatch) -> None:
+def test_public_poll_returns_messages_without_credentials(tmp_path, monkeypatch) -> None:
     server = _server(tmp_path, monkeypatch)
     try:
-        status, _, _ = _request(server, "/api/poll")
-        assert status == 401
-
         app_web.add_msg("adhithiya", "text", "ready")
-        status, headers, body = _request(server, "/api/poll?since=0", token=app_web.CODE)
+        status, headers, body = _request(server, "/api/poll?since=0")
         assert status == 200
         assert headers["Cache-Control"] == "no-store"
         assert json.loads(body)["messages"][0]["text"] == "ready"
@@ -63,19 +59,29 @@ def test_poll_requires_passcode_and_returns_messages(tmp_path, monkeypatch) -> N
         server.server_close()
 
 
-def test_media_supports_ui_query_token_and_rejects_wrong_token(tmp_path, monkeypatch) -> None:
+def test_media_is_public_without_query_token(tmp_path, monkeypatch) -> None:
     server = _server(tmp_path, monkeypatch)
     try:
         (app_web.MEDIA / "sample.png").write_bytes(b"png-data")
-        status, headers, body = _request(
-            server, f"/media/sample.png?t={app_web.CODE}"
-        )
+        status, headers, body = _request(server, "/media/sample.png")
         assert status == 200
         assert headers["Content-Type"] == "image/png"
         assert body == b"png-data"
+    finally:
+        server.shutdown()
+        server.server_close()
 
-        status, _, _ = _request(server, "/media/sample.png?t=wrong")
-        assert status == 401
+
+def test_public_send_accepts_message_without_credentials(tmp_path, monkeypatch) -> None:
+    server = _server(tmp_path, monkeypatch)
+    monkeypatch.setattr(app_web, "ai_reply_async", lambda _text: None)
+    try:
+        status, _, body = _request(
+            server, "/api/send", method="POST",
+            body={"who": "tatharaj", "kind": "text", "text": "hello"},
+        )
+        assert status == 200
+        assert json.loads(body)["message"]["text"] == "hello"
     finally:
         server.shutdown()
         server.server_close()
@@ -84,19 +90,20 @@ def test_media_supports_ui_query_token_and_rejects_wrong_token(tmp_path, monkeyp
 def test_bad_poll_cursor_returns_400(tmp_path, monkeypatch) -> None:
     server = _server(tmp_path, monkeypatch)
     try:
-        status, _, _ = _request(server, "/api/poll?since=not-a-number", token=app_web.CODE)
+        status, _, _ = _request(server, "/api/poll?since=not-a-number")
         assert status == 400
     finally:
         server.shutdown()
         server.server_close()
 
 
-def test_missing_runtime_code_fails_closed(tmp_path, monkeypatch) -> None:
-    server = _server(tmp_path, monkeypatch)
-    try:
-        monkeypatch.setattr(app_web, "CODE", "")
-        status, _, _ = _request(server, "/api/poll?since=0", token="war2526")
-        assert status == 401
-    finally:
-        server.shutdown()
-        server.server_close()
+def test_public_ui_opens_automatically_and_reports_network_failures() -> None:
+    from pathlib import Path
+
+    page = Path(app_web.ROOT / "index.html").read_text(encoding="utf-8")
+    assert '<div id="app">' in page
+    assert "openLine" in page
+    assert "public line" in page
+    assert "connection hiccup" not in page
+    assert "line hiccup — reconnecting" in page
+    assert "X-Token" not in page
