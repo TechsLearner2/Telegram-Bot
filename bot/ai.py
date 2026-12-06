@@ -1022,7 +1022,7 @@ class AIClient:
         except Exception as exc:  # noqa: BLE001
             raise AIError(f"Speech synthesis unavailable: {exc}") from exc
 
-    # ── Clear, OpenRouter-aware error reporting ──────────────
+    # ── OpenAI-compatible gateway error reporting ────────────
     @staticmethod
     def _as_user_error(exc: Exception) -> AIError:
         log.exception("AI call failed")
@@ -1031,32 +1031,48 @@ class AIClient:
 
         if "data policy" in message or "no endpoints found matching your data policy" in message:
             return AIError(
-                "OpenRouter blocked free models due to your privacy toggle — open "
-                "openrouter.ai/settings/privacy and turn ON 'Enable free endpoints "
-                "that may train on inputs'."
+                "OpenRouter blocked this request due to its data policy. Review the "
+                "free-endpoint privacy setting in your OpenRouter account."
             )
-        if any(k in message for k in ("connection error", "connecterror", "timed out", "502", "504")):
+        connection_errors = (
+            "connection error",
+            "connecterror",
+            "timed out",
+            "timeout",
+            "connection refused",
+            "all connection attempts failed",
+            "name or service not known",
+            "temporary failure in name resolution",
+            "network is unreachable",
+            "502",
+            "503",
+            "504",
+        )
+        if any(token in message for token in connection_errors):
             return AIError(
-                "Couldn't reach the AI endpoint (`OPENAI_BASE_URL` in Render). "
-                "Make sure `OPENAI_BASE_URL` is set to `https://openrouter.ai/api/v1` "
-                "and Render has finished redeploying."
+                "Couldn't reach the configured AI endpoint. Check `OPENAI_BASE_URL` in Render. "
+                "For FreeLLMAPI, use its public service URL ending in `/v1` (not `localhost`), "
+                "confirm the gateway is awake, then redeploy."
             )
         if "invalid_api_key" in message or "incorrect api key" in message or "401" in message:
             return AIError(
-                "OpenRouter rejected `OPENAI_API_KEY` (401 Unauthorized) — check your "
-                "`sk-or-v1-...` key in Render → Environment."
+                "The AI endpoint rejected `OPENAI_API_KEY` (401). Verify the unified key for "
+                "the configured gateway in Render → Environment."
             )
         if "quota" in message or "billing" in message or "402" in message:
             return AIError(
-                "Selected model requires credits (402) — set `AI_CHAT_MODEL=openrouter/free` in Render."
+                "The configured AI endpoint/model rejected this request for quota or billing (402). "
+                "Check the gateway account and model configuration."
             )
         if "rate limit" in message or "429" in message:
             return AIError(
-                "Free model rate limit reached (429) — wait a few seconds and send again."
+                "The configured AI endpoint is rate-limiting requests (429). Wait briefly, "
+                "or check the gateway's model/provider limits."
             )
         if "model" in message and ("not found" in message or "does not exist" in message):
             return AIError(
-                "Model ID not found — set `AI_CHAT_MODEL=openrouter/free` in Render → Environment."
+                "The configured AI endpoint does not recognize `AI_CHAT_MODEL`. Check the "
+                "model name supported by your gateway (for example, `auto` if FreeLLMAPI supports it)."
             )
 
         scrubbed = re.sub(r"https?://\S+", "[url]", raw)
