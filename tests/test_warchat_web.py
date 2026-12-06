@@ -129,6 +129,12 @@ def test_public_ui_opens_automatically_and_reports_network_failures() -> None:
     assert "X-Token" not in page
 
 
+def test_web_ai_system_prompt_excludes_repository_brain() -> None:
+    assert "BRAIN.md" not in app_web.SYSTEM
+    assert "private memory" in app_web.SYSTEM
+    assert "only the messages in this WAR CHAT room" in app_web.SYSTEM
+
+
 def test_web_ai_retries_one_empty_reply_then_saves_answer(monkeypatch) -> None:
     import sys
     from types import SimpleNamespace

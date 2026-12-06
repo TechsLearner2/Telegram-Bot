@@ -230,20 +230,33 @@ async def _try_hf_wan_video(
     return None
 
 
+def _build_cinematic_shot_prompts(prompt: str) -> list[str]:
+    """Create three storyboard beats that preserve one scene and subject identity."""
+    continuity = (
+        "Same exact main subject, face, clothing, colors, location, weather, time of day, "
+        "lighting palette, and cinematic art direction in every frame; this is one continuous scene, "
+        "not three unrelated images. No text, captions, logos, or split panels."
+    )
+    return [
+        f"{prompt}. {continuity} Wide 16:9 establishing frame, show the subject and environment clearly, "
+        "cinematic composition, detailed natural lighting.",
+        f"{prompt}. {continuity} Medium 16:9 frame, same subject continues the same action a moment later, "
+        "subtle environmental movement, consistent perspective and color grade.",
+        f"{prompt}. {continuity} Close 16:9 frame, same subject and scene at the action's emotional peak, "
+        "coherent background details, controlled depth of field, crisp cinematic finish.",
+    ]
+
+
 async def _build_cinematic_mp4(
     ai: "AIClient",
     settings: "Settings",
     prompt: str,
     init_image_bytes: bytes | None = None,
 ) -> bytes:
-    """Render a smooth 30fps 1280x720 H.264 MP4 from 3 AI cinematic keyframes."""
+    """Render a smooth 30fps 1280x720 H.264 MP4 from a continuity-matched storyboard."""
     from .ai import AIError
 
-    shot_prompts = [
-        f"{prompt}, wide cinematic establishing shot, atmospheric lighting, ultra detailed, 16:9 film still",
-        f"{prompt}, dynamic medium action angle, rich motion energy, dramatic depth of field, 16:9 film still",
-        f"{prompt}, dramatic close-up hero angle, golden rim lighting, crisp detail, 16:9 film still",
-    ]
+    shot_prompts = _build_cinematic_shot_prompts(prompt)
 
     if init_image_bytes is not None:
         # Photo-to-video: start from the user's photo + 2 AI continuation frames
@@ -352,8 +365,8 @@ def _encode_ken_burns_mp4(frames: list[bytes]) -> bytes:
             "-filter_complex", filter_complex,
             "-map", "[vout]",
             "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "23",
+            "-preset", "medium",
+            "-crf", "20",
             "-pix_fmt", "yuv420p",
             "-movflags", "+faststart",
             out_mp4,

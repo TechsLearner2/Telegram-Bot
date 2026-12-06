@@ -11,7 +11,7 @@ Anyone who can reach the service URL can:
 - Fetch uploaded files and media from `/media/...`.
 - Submit messages under either accepted chat identity (`tatharaj` or `adhithiya`).
 
-Do not use this deployment for private conversations, secrets, credentials, or sensitive media. The service stores messages and media. Web AI replies are disabled by default; if you explicitly set `WARCHAT_AI=on`, public visitors can submit prompts that are sent to the configured AI provider with the shared `BRAIN.md` context.
+Do not use this deployment for private conversations, secrets, credentials, or sensitive media. The service stores messages and media. Web AI replies are disabled by default; if you explicitly set `WARCHAT_AI=on`, public visitors can submit prompts that are sent to the configured AI provider with only the WAR CHAT room history. The web AI does not read the repository `BRAIN.md`; the Telegram bot's separate memory behavior is unchanged.
 
 ## Run / deploy
 

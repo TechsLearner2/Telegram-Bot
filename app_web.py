@@ -1,6 +1,6 @@
 """WAR CHAT — a public web chat alongside the Telegram bot in one service.
 - Reuses the bot's env: OPENAI_API_KEY / OPENAI_BASE_URL / AI_CHAT_MODEL
-- Optional web AI replies use BRAIN.md when WARCHAT_AI is explicitly enabled
+- Optional web AI replies use only the WAR CHAT room history (never BRAIN.md)
 - Public access: chat, history, and media endpoints have no authentication gate
 - Store: data/warchat_messages.json (separate from the bot's SQLite)"""
 from __future__ import annotations
@@ -61,14 +61,6 @@ def add_msg(who, kind, text, media=None, name=None, size=None):
     return m
 
 
-def _brain_text() -> str:
-    p = ROOT / "BRAIN.md"
-    try:
-        return p.read_text(encoding="utf-8")[:8000]
-    except Exception:
-        return ""
-
-
 def _web_ai_enabled() -> bool:
     """Web AI is opt-in; public visitors otherwise only share the chat room."""
     return (os.getenv("WARCHAT_AI", "off") or "off").strip().lower() in {
@@ -77,12 +69,12 @@ def _web_ai_enabled() -> bool:
 
 
 SYSTEM = (
-    "You are ADHITHIYA in WAR CHAT, a public web chat used by Tatharaj and visitors "
-    "(same AI as his Telegram bot, same memory snapshot below).\n"
+    "You are ADHITHIYA in WAR CHAT, a public web chat used by Tatharaj and visitors.\n"
+    "Use only the messages in this WAR CHAT room as conversation context. You do not have "
+    "access to Telegram history or private memory.\n"
     "Voice: close friend texting — short, warm, natural, English, 'boss' sparingly. "
     "Never robotic, never nag, never message first (in WAR CHAT that means: only reply to what he sends). "
-    "Keep replies under 5 lines unless he asks for depth.\n\n"
-    "=== SHARED BRAIN SNAPSHOT ===\n" + _brain_text() + "\n=== END SNAPSHOT ==="
+    "Keep replies under 5 lines unless he asks for depth."
 )
 
 
