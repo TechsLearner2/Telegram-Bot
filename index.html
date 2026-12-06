@@ -53,7 +53,7 @@ footer{background:var(--panel);padding:8px;border-top:1px solid #222d34}
 </style></head><body>
 <div id="toast" role="status" aria-live="polite"></div>
 <div id="app">
-  <header><div class="av">🤖</div><div><div class="nm">Adhithiya ⚔️</div><div class="st" id="status">public line · replies between rounds</div></div><div class="sp"></div>
+  <header><div class="av">🤖</div><div><div class="nm">Adhithiya ⚔️</div><div class="st" id="status">public room · web AI is optional</div></div><div class="sp"></div>
   <button class="hbtn" onclick="ping()" title="ping">🔔</button></header>
   <div id="feed"></div><div id="typing"></div>
   <footer>
@@ -105,7 +105,7 @@ async function poll(){
     let grew=false;
     j.messages.forEach(m=>{last=Math.max(last,m.id);render(m);grew=true});
     if(grew){feed.scrollTop=feed.scrollHeight}
-    lastPollErrorAt=0;$('#status').textContent='public line · replies between rounds';
+    lastPollErrorAt=0;$('#status').textContent='public room · web AI is optional';
   }catch(e){
     $('#status').textContent='reconnecting…';
     const now=Date.now();if(now-lastPollErrorAt>10000){toast('line hiccup — reconnecting…');lastPollErrorAt=now}

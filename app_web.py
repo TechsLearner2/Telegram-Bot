@@ -1,7 +1,6 @@
-"""WAR CHAT — the original private side-door (web), now answering with the SAME brain
-as the TG bot. Runs inside the SAME Render service: one process, two doors.
+"""WAR CHAT — a public web chat alongside the Telegram bot in one service.
 - Reuses the bot's env: OPENAI_API_KEY / OPENAI_BASE_URL / AI_CHAT_MODEL
-- Injects BRAIN.md (repo root) so web and TG share one memory snapshot
+- Optional web AI replies use BRAIN.md when WARCHAT_AI is explicitly enabled
 - Public access: chat, history, and media endpoints have no authentication gate
 - Store: data/warchat_messages.json (separate from the bot's SQLite)"""
 from __future__ import annotations
@@ -70,8 +69,15 @@ def _brain_text() -> str:
         return ""
 
 
+def _web_ai_enabled() -> bool:
+    """Web AI is opt-in; public visitors otherwise only share the chat room."""
+    return (os.getenv("WARCHAT_AI", "off") or "off").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
 SYSTEM = (
-    "You are ADHITHIYA in WAR CHAT, the private web side-door of your boss Tatharaj "
+    "You are ADHITHIYA in WAR CHAT, a public web chat used by Tatharaj and visitors "
     "(same AI as his Telegram bot, same memory snapshot below).\n"
     "Voice: close friend texting — short, warm, natural, English, 'boss' sparingly. "
     "Never robotic, never nag, never message first (in WAR CHAT that means: only reply to what he sends). "
@@ -102,13 +108,22 @@ def ai_reply_async(user_text: str) -> None:
                 for m in msgs
                 if m.get("kind") == "text" and m.get("text")
             ][-12:]
-            response = client.chat.completions.create(
-                model=settings.chat_model,
-                messages=[{"role": "system", "content": SYSTEM}, *hist],
-                max_tokens=500,
-                temperature=0.7,
-            )
-            answer = (response.choices[0].message.content or "").strip() or "…"
+            messages = [{"role": "system", "content": SYSTEM}, *hist]
+            answer = ""
+            for attempt in range(2):
+                response = client.chat.completions.create(
+                    model=settings.chat_model,
+                    messages=messages,
+                    max_tokens=500,
+                    temperature=0.7,
+                )
+                answer = (response.choices[0].message.content or "").strip()
+                if answer:
+                    break
+                if attempt == 0:
+                    messages.append({"role": "system", "content": "Reply in plain text with one short response."})
+            if not answer:
+                answer = "⚠️ The AI service returned an empty reply. Please try again in a moment."
         except Exception:  # noqa: BLE001 — details stay in server logs, not the chat
             log.exception("WAR CHAT AI request failed")
             answer = "⚠️ I hit an AI hiccup. Please try again in a moment."
@@ -202,8 +217,8 @@ class WarchatH(BaseHTTPRequestHandler):
                 (MEDIA / fn).write_bytes(raw)
                 m['media'] = fn; m['name'] = (name or fn)[:120]; m['size'] = len(raw)
             saved = add_msg(m['from'], m['kind'], m['text'], m['media'], m['name'], m['size'])
-            # THE MERGE: text from boss gets the SAME brain as the TG bot
-            if who == 'tatharaj' and kind == 'text' and m['text'].strip():
+            # Public web AI is off by default; Telegram AI is unaffected.
+            if _web_ai_enabled() and who == 'tatharaj' and kind == 'text' and m['text'].strip():
                 ai_reply_async(m['text'])
             return self._json({'ok': True, 'message': saved})
         if u.path == '/api/seen':
