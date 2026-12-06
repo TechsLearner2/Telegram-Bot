@@ -2,11 +2,12 @@
 as the TG bot. Runs inside the SAME Render service: one process, two doors.
 - Reuses the bot's env: OPENAI_API_KEY / OPENAI_BASE_URL / AI_CHAT_MODEL
 - Injects BRAIN.md (repo root) so web and TG share one memory snapshot
-- Passcode gate: X-Token header (default war2526, override with WARCHAT_CODE)
+- Passcode gate: X-Token header (WARCHAT_CODE or the runtime BOT_PASSCODE)
 - Store: data/warchat_messages.json (separate from the bot's SQLite)"""
 from __future__ import annotations
 
 import base64
+import importlib
 import json
 import logging
 import os
@@ -19,14 +20,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from bot.config import settings
+# Read only process-level secrets before bot.config loads the checked-in .env preset.
+# A missing runtime code must never fall back to a passcode published in source.
+_ACCESS_CODE = os.environ.get("WARCHAT_CODE") or os.environ.get("BOT_PASSCODE") or ""
+
+settings = importlib.import_module("bot.config").settings
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 MEDIA = DATA / "media"
 STORE = DATA / "warchat_messages.json"
-# Match the ZIP's expected passcode; allow Render to override it without a code change.
-CODE = os.environ.get("WARCHAT_CODE", "war2526")
+CODE = _ACCESS_CODE
 log = logging.getLogger("warchat")
 _lock = threading.Lock()
 
@@ -136,6 +140,8 @@ class WarchatH(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(obj).encode())
 
     def auth(self, h, query_token=''):
+        if not CODE:
+            return False
         supplied = h.get('X-Token', '') or query_token
         return secrets.compare_digest(supplied.encode('utf-8'), CODE.encode('utf-8'))
 
@@ -231,5 +237,7 @@ def serve(port: int):
     os.makedirs(MEDIA, exist_ok=True)
     if not STORE.exists():
         save_msgs([])
+    if not CODE:
+        log.error("WAR CHAT is locked: set WARCHAT_CODE or BOT_PASSCODE in the service environment")
     print(f"WAR CHAT web door on 0.0.0.0:{port} — same brain as the TG bot")
     ThreadingHTTPServer(('0.0.0.0', port), WarchatH).serve_forever()
