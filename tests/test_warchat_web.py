@@ -33,6 +33,7 @@ def _request(server: ThreadingHTTPServer, path: str, *, token: str | None = None
 
 
 def _server(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_web, "CODE", "test-passcode")
     data = tmp_path / "data"
     media = data / "media"
     media.mkdir(parents=True)
@@ -85,6 +86,17 @@ def test_bad_poll_cursor_returns_400(tmp_path, monkeypatch) -> None:
     try:
         status, _, _ = _request(server, "/api/poll?since=not-a-number", token=app_web.CODE)
         assert status == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_missing_runtime_code_fails_closed(tmp_path, monkeypatch) -> None:
+    server = _server(tmp_path, monkeypatch)
+    try:
+        monkeypatch.setattr(app_web, "CODE", "")
+        status, _, _ = _request(server, "/api/poll?since=0", token="war2526")
+        assert status == 401
     finally:
         server.shutdown()
         server.server_close()
