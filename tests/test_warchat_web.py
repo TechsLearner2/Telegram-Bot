@@ -72,9 +72,11 @@ def test_media_is_public_without_query_token(tmp_path, monkeypatch) -> None:
         server.server_close()
 
 
-def test_public_send_accepts_message_without_credentials(tmp_path, monkeypatch) -> None:
+def test_public_send_accepts_message_without_credentials_and_ai_is_off_by_default(tmp_path, monkeypatch) -> None:
     server = _server(tmp_path, monkeypatch)
-    monkeypatch.setattr(app_web, "ai_reply_async", lambda _text: None)
+    monkeypatch.delenv("WARCHAT_AI", raising=False)
+    ai_calls = []
+    monkeypatch.setattr(app_web, "ai_reply_async", lambda text: ai_calls.append(text))
     try:
         status, _, body = _request(
             server, "/api/send", method="POST",
@@ -82,6 +84,24 @@ def test_public_send_accepts_message_without_credentials(tmp_path, monkeypatch) 
         )
         assert status == 200
         assert json.loads(body)["message"]["text"] == "hello"
+        assert ai_calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_web_ai_can_be_explicitly_enabled(tmp_path, monkeypatch) -> None:
+    server = _server(tmp_path, monkeypatch)
+    monkeypatch.setenv("WARCHAT_AI", "on")
+    ai_calls = []
+    monkeypatch.setattr(app_web, "ai_reply_async", lambda text: ai_calls.append(text))
+    try:
+        status, _, _ = _request(
+            server, "/api/send", method="POST",
+            body={"who": "tatharaj", "kind": "text", "text": "hello"},
+        )
+        assert status == 200
+        assert ai_calls == ["hello"]
     finally:
         server.shutdown()
         server.server_close()
@@ -103,7 +123,46 @@ def test_public_ui_opens_automatically_and_reports_network_failures() -> None:
     page = Path(app_web.ROOT / "index.html").read_text(encoding="utf-8")
     assert '<div id="app">' in page
     assert "openLine" in page
-    assert "public line" in page
+    assert "public room" in page
     assert "connection hiccup" not in page
     assert "line hiccup — reconnecting" in page
     assert "X-Token" not in page
+
+
+def test_web_ai_retries_one_empty_reply_then_saves_answer(monkeypatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    calls = []
+    saved = []
+    completed = threading.Event()
+    responses = ["", "Recovered answer"]
+
+    class FakeOpenAI:
+        def __init__(self, **_kwargs):
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self.create_completion)
+            )
+
+        def create_completion(self, **_kwargs):
+            calls.append(True)
+            content = responses.pop(0)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
+            )
+
+    def save_message(*args):
+        saved.append(args)
+        completed.set()
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=FakeOpenAI))
+    monkeypatch.setattr(app_web, "load_msgs", lambda: [
+        {"from": "tatharaj", "kind": "text", "text": "hello"}
+    ])
+    monkeypatch.setattr(app_web, "add_msg", save_message)
+
+    app_web.ai_reply_async("hello")
+
+    assert completed.wait(timeout=3)
+    assert len(calls) == 2
+    assert saved[-1][0:3] == ("adhithiya", "text", "Recovered answer")

@@ -13,7 +13,11 @@ The token belongs to YOUR Google account — treat it like a password.
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -444,12 +448,54 @@ class GoogleToolbox:
             return f"Google API error: {exc}"
 
 
+def _restore_google_token(token_file: Path) -> bool:
+    """Materialize a validated OAuth token from GOOGLE_TOKEN_B64, if configured."""
+    encoded = os.getenv("GOOGLE_TOKEN_B64", "")
+    if not encoded.strip():
+        return True
+
+    temporary_path: str | None = None
+    try:
+        raw = base64.b64decode("".join(encoded.split()), validate=True)
+        payload = json.loads(raw)
+        required = ("refresh_token", "token_uri", "client_id", "client_secret")
+        if not isinstance(payload, dict) or any(
+            not isinstance(payload.get(key), str) or not payload[key] for key in required
+        ):
+            raise ValueError("OAuth token JSON is missing required authorized-user fields")
+
+        token_file.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary_path = tempfile.mkstemp(
+            prefix=f".{token_file.name}.", suffix=".tmp", dir=token_file.parent
+        )
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+        os.replace(temporary_path, token_file)
+        temporary_path = None
+        try:
+            os.chmod(token_file, 0o600)
+        except OSError:
+            log.warning("Could not restrict permissions on the restored Google token file")
+        log.info("Google OAuth token materialized from GOOGLE_TOKEN_B64")
+        return True
+    except Exception:  # noqa: BLE001 — never log or expose the secret value
+        if temporary_path:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
+        log.exception("Could not restore Google OAuth token from GOOGLE_TOKEN_B64")
+        return False
+
+
 _shared: GoogleToolbox | None = None
 
 
 def get_google_toolbox(token_file: Path, read_only: bool = False) -> GoogleToolbox | None:
     """Return a cached toolbox, or None when not configured."""
     global _shared
+    if not _restore_google_token(token_file):
+        return None
     if _shared is not None:
         return _shared
     if not _libs_available():
