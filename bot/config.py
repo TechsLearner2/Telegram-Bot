@@ -101,6 +101,23 @@ def _lab_totp_secret() -> str:
     return raw if len(decoded) >= 16 else ""
 
 
+def _lab_network_mode() -> str:
+    """Python-sandbox network policy: off (default) | allowlist | all."""
+    raw = (os.getenv("LAB_NETWORK_MODE", "") or "off").strip().lower()
+    return raw if raw in {"off", "allowlist", "all"} else "off"
+
+
+def _lab_target_allowlist() -> tuple[str, ...]:
+    """Hosts/CIDRs the sandbox may reach when LAB_NETWORK_MODE=allowlist."""
+    raw = os.getenv("LAB_TARGET_ALLOWLIST", "") or ""
+    seen: list[str] = []
+    for part in raw.replace(",", " ").replace(";", " ").split():
+        entry = part.strip().strip("[]").lower()
+        if entry and entry not in seen:
+            seen.append(entry)
+    return tuple(seen)
+
+
 @dataclass(frozen=True)
 class Settings:
     telegram_token: str = (os.getenv("TELEGRAM_BOT_TOKEN", "") or os.getenv("TG_TOKEN", "")).strip()
@@ -111,6 +128,11 @@ class Settings:
     lab_owner_id: int = max(0, _get_int("LAB_OWNER_ID", 0))
     lab_access_code_hash: str = field(default_factory=_lab_access_code_hash, repr=False)
     lab_totp_secret: str = field(default_factory=_lab_totp_secret, repr=False)
+    # Network policy for the Python sandbox (ethical lab). 'off' keeps today's
+    # fully-offline behavior; 'allowlist' permits only LAB_TARGET_ALLOWLIST
+    # destinations; 'all' permits full egress from the bot host.
+    lab_network_mode: str = field(default_factory=_lab_network_mode)
+    lab_target_allowlist: tuple[str, ...] = field(default_factory=_lab_target_allowlist)
 
     # ── Passcode lock & breach protection ──────────────────
     # Set BOT_PASSCODE in Render Environment (never in git) to lock the bot.

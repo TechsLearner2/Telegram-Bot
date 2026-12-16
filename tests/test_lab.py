@@ -76,9 +76,10 @@ def test_lab_authorization_and_private_scope(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_lab_history_is_volatile_and_bounded() -> None:
     context = SimpleNamespace(user_data={})
-    for index in range(12):
+    for index in range(lab.MAX_TURNS + 4):
         lab.remember_turn(context, f"prompt-{index}", f"answer-{index}")
     assert len(lab.history(context)) == lab.MAX_TURNS * 2
+    # range(MAX_TURNS + 4) inserted: the oldest survivor is the 5th prompt.
     assert lab.history(context)[0]["content"] == "prompt-4"
     lab.clear(context)
     assert lab.history(context) == []
@@ -211,8 +212,12 @@ async def test_lab_idle_expiry_drops_history(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_lab_confirmation_discloses_web_access_scope() -> None:
+    # Discloses the env-driven sandbox network policy instead of claiming a
+    # flat "no network access", plus the opted-in read-only public web surface.
     assert "read-only public" in lab.LAB_SYSTEM_PROMPT
-    assert "the Python runner has no network access" in lab.LAB_SYSTEM_PROMPT
+    assert "LAB_NETWORK_MODE" in lab.LAB_SYSTEM_PROMPT
+    assert "the Python runner has no network access" not in lab.LAB_SYSTEM_PROMPT
+    assert "browser_open/browser_act/browser_look" in lab.LAB_SYSTEM_PROMPT
 
 
 @pytest.mark.asyncio
@@ -276,3 +281,180 @@ def test_lab_toolbox_is_narrowly_allowlisted() -> None:
     assert "Do not claim the bot is a VM" in lab.LAB_SYSTEM_PROMPT
     assert "Never edit the live bot source" in lab.LAB_SYSTEM_PROMPT
     assert "reviewable code drafts" in lab.LAB_SYSTEM_PROMPT
+
+
+def test_lab_tools_include_browser_eyes() -> None:
+    assert {"browser_open", "browser_act", "browser_look"} <= lab.LAB_TOOLS
+
+
+def test_network_notice_reflects_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = SimpleNamespace(lab_network_mode="off", lab_target_allowlist=())
+    monkeypatch.setattr(lab, "get_services", lambda: SimpleNamespace(settings=settings))
+    assert "Outbound network is disabled" in lab._network_notice()
+
+    settings.lab_network_mode = "allowlist"
+    settings.lab_target_allowlist = ("127.0.0.1", "10.0.0.0/8")
+    notice = lab._network_notice()
+    assert "127.0.0.1" in notice and "10.0.0.0/8" in notice
+
+    settings.lab_network_mode = "all"
+    assert "FULL outbound network access" in lab._network_notice()
+
+    # Settings objects without the new attributes still produce a safe notice.
+    monkeypatch.setattr(
+        lab, "get_services", lambda: SimpleNamespace(settings=SimpleNamespace())
+    )
+    assert "Outbound network is disabled" in lab._network_notice()
+
+
+def test_network_mode_env_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAB_NETWORK_MODE", "ALLOWLIST")
+    monkeypatch.setenv("LAB_TARGET_ALLOWLIST", "127.0.0.1, 10.10.10.0/24; Lab.Example.com")
+    settings = Settings()
+    assert settings.lab_network_mode == "allowlist"
+    assert settings.lab_target_allowlist == (
+        "127.0.0.1",
+        "10.10.10.0/24",
+        "lab.example.com",
+    )
+
+    monkeypatch.setenv("LAB_NETWORK_MODE", "yolo")
+    assert Settings().lab_network_mode == "off"
+
+    monkeypatch.delenv("LAB_NETWORK_MODE", raising=False)
+    monkeypatch.delenv("LAB_TARGET_ALLOWLIST", raising=False)
+    fresh = Settings()
+    assert fresh.lab_network_mode == "off"
+    assert fresh.lab_target_allowlist == ()
+
+
+@pytest.mark.asyncio
+async def test_lab_status_reports_network_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    services = _services()
+    services.settings.lab_network_mode = "allowlist"
+    services.settings.lab_target_allowlist = ("127.0.0.1", "lab.example.com")
+    monkeypatch.setattr(lab, "get_services", lambda: services)
+    update = _update()
+    context = SimpleNamespace(
+        user_data={},
+        application=SimpleNamespace(bot_data={}),
+        bot=SimpleNamespace(),
+    )
+    sent: list[str] = []
+
+    async def reply(update_, context_, text, *args, **kwargs):
+        sent.append(text)
+
+    context.args = ["status"]
+    monkeypatch.setattr(lab, "ephemeral_reply", reply)
+    await lab.command(update, context)
+    assert sent, "status must reply"
+    text = sent[0]
+    assert "Lab status" in text
+    assert "Session:" in text
+    assert "allowlist" in text and "127.0.0.1" in text
+    assert "MFA:" in text
+    # /lab status must not activate the mode.
+    assert not lab.is_active(context, update)
+
+
+def test_sandbox_network_policy_modes() -> None:
+    """TCP loopback policy: off / allowlist / CIDR / all, plus bind+AF_UNIX denial."""
+    import socket
+    import threading
+    import time as _time
+
+    from bot.sandbox import run_python, wrap_script
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    port = listener.getsockname()[1]
+
+    def serve() -> None:
+        deadline = _time.time() + 60
+        while _time.time() < deadline:
+            try:
+                listener.settimeout(1.0)
+                conn, _ = listener.accept()
+            except (TimeoutError, OSError):
+                continue
+            with conn:
+                conn.settimeout(2)
+                try:
+                    conn.recv(16)
+                    conn.sendall(b"PONG")
+                except OSError:
+                    pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    script = (
+        "import socket\n"
+        f"s = socket.create_connection(('127.0.0.1', {port}), 2)\n"
+        "s.sendall(b'PING')\n"
+        "print(s.recv(16).decode())\n"
+    )
+    try:
+        # off: nothing leaves, original offline message.
+        result = run_python(wrap_script(script), timeout=20, keep_files=False, net_mode="off")
+        assert result.exit_code != 0
+        assert "Outbound network access is disabled in sandbox." in result.stderr
+
+        # allowlist without our target: refused by policy, no packet.
+        result = run_python(
+            wrap_script(script),
+            timeout=20,
+            keep_files=False,
+            net_mode="allowlist",
+            net_allowlist=("10.255.255.1",),
+        )
+        assert result.exit_code != 0
+        assert "Sandbox network policy blocked outbound" in result.stderr
+
+        # allowlist with the exact host: end-to-end connect works.
+        result = run_python(
+            wrap_script(script),
+            timeout=20,
+            keep_files=False,
+            net_mode="allowlist",
+            net_allowlist=("127.0.0.1",),
+        )
+        assert result.exit_code == 0, result.stderr
+        assert "PONG" in result.stdout
+
+        # CIDR entries cover the loopback range too.
+        result = run_python(
+            wrap_script(script),
+            timeout=20,
+            keep_files=False,
+            net_mode="allowlist",
+            net_allowlist=("127.0.0.0/8",),
+        )
+        assert result.exit_code == 0 and "PONG" in result.stdout, result.stderr
+
+        # all: full egress from the host...
+        result = run_python(wrap_script(script), timeout=20, keep_files=False, net_mode="all")
+        assert result.exit_code == 0 and "PONG" in result.stdout, result.stderr
+
+        # ...but listeners stay denied in every mode.
+        result = run_python(
+            wrap_script("import socket\nsocket.socket().bind(('127.0.0.1', 0))"),
+            timeout=20,
+            keep_files=False,
+            net_mode="all",
+        )
+        assert result.exit_code != 0
+        assert "Listening sockets are disabled in sandbox." in result.stderr
+
+        # AF_UNIX stays denied in every mode too.
+        result = run_python(
+            wrap_script("import socket\nsocket.socket(socket.AF_UNIX).connect('/tmp/x.sock')"),
+            timeout=20,
+            keep_files=False,
+            net_mode="all",
+        )
+        assert result.exit_code != 0
+        assert "Sandbox network policy blocked outbound" in result.stderr
+    finally:
+        listener.close()

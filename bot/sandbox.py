@@ -56,12 +56,84 @@ def _run():
         "os.forkpty",
         "pty.spawn",
     }
-    BLOCKED_NET = {
-        "socket.connect",
-        "socket.bind",
-        "socket.sendto",
-        "socket.sendmsg",
-    }
+    # Network policy: "off" (default) blocks everything, "allowlist" permits
+    # only NET_ALLOW destinations (hosts/CIDRs), "all" permits full egress.
+    # Listening sockets (bind) and AF_UNIX are denied in every mode.
+    NET_MODE = str(cfg.get("net_mode", "off") or "off").lower()
+    if NET_MODE not in ("off", "allowlist", "all"):
+        NET_MODE = "off"
+    NET_ALLOW = tuple(
+        str(entry).strip().strip("[]").lower()
+        for entry in (cfg.get("net_allowlist") or ())
+        if str(entry).strip()
+    )
+    OFFLINE_MSG = "Outbound network access is disabled in sandbox."
+    LISTEN_MSG = "Listening sockets are disabled in sandbox."
+    _RESOLVE_CACHE = {}
+
+    def _addr_of(args):
+        # Address is the first tuple/str argument across CPython versions
+        # (connect/bind: (sock, addr); sendto/sendmsg may put data first).
+        for item in args:
+            if isinstance(item, (tuple, str)):
+                return item
+        return None
+
+    def _ip_in_allow(ip_str):
+        import ipaddress
+
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        for entry in NET_ALLOW:
+            try:
+                if ip in ipaddress.ip_network(entry, strict=False):
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _peer_allowed(addr):
+        if isinstance(addr, str) or not isinstance(addr, tuple) or not addr:
+            return False  # AF_UNIX / malformed addresses never allowed, any mode
+        if NET_MODE == "all":
+            return True
+        if NET_MODE != "allowlist" or not NET_ALLOW:
+            return False
+        host = str(addr[0]).strip().strip("[]").lower()
+        if not host:
+            return False
+        if host in NET_ALLOW:
+            return True
+        try:
+            import ipaddress
+
+            ipaddress.ip_address(host)
+        except ValueError:
+            host_is_ip = False
+        else:
+            host_is_ip = True
+        if host_is_ip:
+            return _ip_in_allow(host)
+        # Hostname entry matched exactly above; otherwise resolve once and
+        # compare the resulting IPs against IP/CIDR allowlist entries.
+        if host in _RESOLVE_CACHE:
+            return _RESOLVE_CACHE[host]
+        import socket as _socket
+
+        ok = False
+        try:
+            for info in _socket.getaddrinfo(host, None):
+                peer = info[4][0] if info[4] else ""
+                if peer and (peer in NET_ALLOW or _ip_in_allow(peer)):
+                    ok = True
+                    break
+        except Exception:
+            ok = False
+        _RESOLVE_CACHE[host] = ok
+        return ok
+
     MUTATE_FS = {
         "os.remove",
         "os.unlink",
@@ -98,8 +170,19 @@ def _run():
     def _audit_hook(event, args):
         if event in BLOCKED_PROC:
             raise PermissionError(f"Process spawning ({event}) is disabled in sandbox.")
-        if event in BLOCKED_NET:
-            raise PermissionError("Outbound network access is disabled in sandbox.")
+        if event == "socket.bind":
+            raise PermissionError(LISTEN_MSG)
+        if event in ("socket.connect", "socket.sendto", "socket.sendmsg"):
+            if NET_MODE == "off":
+                raise PermissionError(OFFLINE_MSG)
+            addr = _addr_of(args)
+            if addr is None and event != "socket.connect":
+                return  # destinationless send on a socket already vetted at connect
+            if not _peer_allowed(addr):
+                raise PermissionError(
+                    "Sandbox network policy blocked outbound connection to %r "
+                    "(LAB_NETWORK_MODE=%s)." % (addr, NET_MODE)
+                )
         if event == "open":
             path_arg = args[0] if len(args) > 0 else None
             mode = args[1] if len(args) > 1 else ""
@@ -163,9 +246,20 @@ def run_python(
     timeout: int = 15,
     keep_files: bool = True,
     workspace_root: Path | None = None,
+    *,
+    net_mode: str = "off",
+    net_allowlist: tuple[str, ...] | list[str] = (),
 ) -> ExecutionResult:
-    """Execute `code` in an isolated subprocess and capture the result."""
+    """Execute `code` in an isolated subprocess and capture the result.
+
+    `net_mode`/`net_allowlist` drive the audit hook's outbound policy:
+    "off" (default) blocks all sockets, "allowlist" permits only the listed
+    hosts/CIDRs (AF_UNIX and listening sockets stay blocked in every mode),
+    "all" permits full egress from the host.
+    """
     timeout = max(1, min(int(timeout), 60))
+    if net_mode not in {"off", "allowlist", "all"}:
+        net_mode = "off"
     workdir = tempfile.mkdtemp(prefix="adh-exec-")
 
     # Mirror user's workspace files (excluding .extracted.txt sidecars) so scripts
@@ -221,6 +315,8 @@ def run_python(
             "app_root": str(APP_ROOT),
             "protected_roots": protected_roots,
             "py_prefixes": [sys.prefix, sys.base_prefix],
+            "net_mode": net_mode,
+            "net_allowlist": list(net_allowlist or ()),
         }
     )
     Path(workdir, ".user_code.py").write_text(code, encoding="utf-8")
