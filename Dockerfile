@@ -15,6 +15,10 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade "pip>=26.2" "setuptools>=84.1.0" \
     && pip install --no-cache-dir -r requirements.txt
 
+# Headless Chromium for the browser_* agent tools (open sites, play games, screenshots).
+# Runs as root before the unprivileged user switch so --with-deps can apt-install system libs.
+RUN python -m playwright install --with-deps chromium
+
 COPY . .
 
 # Non-root user. The code sandbox runs Python subprocesses in /tmp, which this

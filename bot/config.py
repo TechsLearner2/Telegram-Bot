@@ -145,6 +145,7 @@ class Settings:
 
     # ── Tools (real actions: search, weather, math, clock, reminders) ──
     tools_enabled: bool = _get_bool("TOOLS_ENABLED", True)
+    browser_enabled: bool = _get_bool("BROWSER_ENABLED", True)
     tavily_api_key: str = os.getenv("TAVILY_API_KEY", "").strip()
 
     # ── Agent depth ────────────────────────────────────────
