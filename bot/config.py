@@ -129,7 +129,6 @@ class Settings:
     pollinations_api_key: str = os.getenv("POLLINATIONS_API_KEY", "").strip()
     hf_token: str = os.getenv("HF_TOKEN", "").strip()
     groq_api_key: str = os.getenv("GROQ_API_KEY", "").strip()
-    safe_image_filter: bool = _get_bool("SAFE_IMAGE_FILTER", True)
 
     # Per-service overrides — lets you run the CHAT model on a self-hosted,
     # policy-free endpoint (e.g. Ollama/vLLM) while images/voice stay on OpenAI,

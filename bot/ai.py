@@ -22,15 +22,7 @@ import httpx
 from openai import AsyncOpenAI
 
 from .config import Settings
-from .safety import (
-    SFW_NEGATIVE_PROMPT,
-    VISION_SAFETY_PROMPT,
-    build_moderation_sheet_data_url,
-    build_sfw_image_prompt,
-    check_prompt_safety,
-    normalize_raster_image,
-    parse_safety_verdict,
-)
+from .raster import normalize_raster_image
 from .tools import Toolbox, parse_arguments
 
 log = logging.getLogger(__name__)
@@ -247,7 +239,6 @@ class AIClient:
         toolbox = Toolbox(
             self.settings,
             user_id=user_id,
-            origin_prompt=prompt,
             allowed_tools=allowed_tools,
             privacy_mode=privacy_mode,
         )
@@ -513,7 +504,7 @@ class AIClient:
     async def _try_hf_flux_schnell(
         self, prompt: str, n: int, width: int, height: int
     ) -> list[bytes]:
-        """Call official Black Forest Labs FLUX.1-schnell HF Space (avoids Pollinations zimage NSFW bias)."""
+        """Call official Black Forest Labs FLUX.1-schnell HF Space."""
         space_base = "https://black-forest-labs-flux-1-schnell.hf.space"
         w = max(256, min(1536, (width // 32) * 32))
         h = max(256, min(1536, (height // 32) * 32))
@@ -562,34 +553,21 @@ class AIClient:
     async def _try_pollinations_flux(
         self, prompt: str, cfg_model: str, n: int, width: int, height: int
     ) -> list[bytes]:
-        # Strictly allowlist vetted SFW Pollinations models when safe_image_filter is enabled
-        # (blocks zimage, tongyi-mai/z-image-turbo, and uncensored community aliases).
-        safe_allowlist = {"flux", "flux-schnell", "gptimage", "kontext", "seedream"}
-        if self.settings.safe_image_filter:
-            p_model = cfg_model.lower().strip() if cfg_model.lower().strip() in safe_allowlist else "flux"
-            if p_model != "flux" and not self.settings.pollinations_api_key:
-                p_model = "flux"
-        else:
-            p_model = cfg_model or "flux"
-            if "/" in p_model and not self.settings.pollinations_api_key:
-                p_model = "flux"
+        p_model = cfg_model or "flux"
+        if "/" in p_model and not self.settings.pollinations_api_key:
+            p_model = "flux"
 
         headers = {"User-Agent": "ADHITHIYA-TelegramBot/2.1"}
-        if self.settings.safe_image_filter:
-            headers["Pollinations-Safe"] = "true,nsfw,sexual,violence"
         if self.settings.pollinations_api_key:
             headers["Authorization"] = f"Bearer {self.settings.pollinations_api_key}"
 
         encoded_prompt = urllib.parse.quote(prompt, safe="")
-        encoded_neg = urllib.parse.quote(SFW_NEGATIVE_PROMPT, safe="")
 
         images: list[bytes] = []
         async with httpx.AsyncClient(timeout=75, follow_redirects=True, headers=headers) as http:
             for _ in range(n):
                 seed = secrets.randbelow(1_000_000_000)
                 query = f"width={width}&height={height}&seed={seed}&nologo=true&enhance=false&model={urllib.parse.quote(p_model, safe='')}"
-                if self.settings.safe_image_filter:
-                    query += f"&safe=true&negative_prompt={encoded_neg}"
 
                 gen_url = f"https://gen.pollinations.ai/image/{encoded_prompt}?{query}"
                 legacy_url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?{query}"
@@ -610,94 +588,18 @@ class AIClient:
                         log.warning("Pollinations image request failed (%s): %s", url.split("/")[2], exc)
         return images
 
-    async def verify_images_sfw(self, images: list[bytes]) -> bool:
-        """Verify generated (or uploaded) image bytes contain no 18+ / NSFW content via Vision.
-
-        Fails CLOSED (`False`) when `safe_image_filter` is enabled and no Vision model
-        explicitly confirms `SAFE` — preventing 429 burst/stress floods from failing open.
-        """
-        if not self.settings.safe_image_filter or not images:
-            return True
-        sheet_url = build_moderation_sheet_data_url(images)
-        if not sheet_url:
-            return False
-        if not self.settings.openai_api_key:
-            log.warning("Vision SFW check failed closed: OPENAI_API_KEY is not configured")
-            return False
-
-        primary = self.settings.agent_planner_model or self.settings.chat_model
-        candidates = self._candidate_models(primary, vision=True)
-        for sweep in range(2):
-            saw_transient_error = False
-            for model in candidates:
-                try:
-                    resp = await self._chat_client.chat.completions.create(
-                        model=model,
-                        messages=[
-                            {
-                                "role": "user",
-                                "content": [
-                                    {"type": "text", "text": VISION_SAFETY_PROMPT},
-                                    {"type": "image_url", "image_url": {"url": sheet_url}},
-                                ],
-                            }
-                        ],
-                        temperature=0.0,
-                        max_tokens=160,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    err_l = str(exc).lower()
-                    if any(
-                        k in err_l
-                        for k in ("content_filter", "moderation", "safety", "nsfw", "prohibited", "sexual")
-                    ):
-                        log.warning("Vision moderation flagged image as 18+/NSFW on %s: %s", model, exc)
-                        return False
-                    saw_transient_error = True
-                    log.warning("Vision safety check unavailable on %s (sweep %d): %s", model, sweep + 1, exc)
-                    continue
-
-                choices = getattr(resp, "choices", None) or []
-                if not choices:
-                    continue
-                choice = choices[0]
-                verdict = parse_safety_verdict(
-                    getattr(choice.message, "content", None),
-                    finish_reason=getattr(choice, "finish_reason", None),
-                )
-                if verdict is not None:
-                    if not verdict:
-                        log.warning("Vision classifier rejected generated image as 18+/NSFW (model=%s)", model)
-                    return verdict
-            if not saw_transient_error:
-                break
-            if sweep == 0:
-                await asyncio.sleep(0.8)
-
-        log.error("All vision safety models unreachable/indeterminate under load; failing closed")
-        return False
-
-    # ── Image generation (Multi-tier SFW pipeline + Vision 18+ gate) ──
+    # ── Image generation (multi-tier provider pipeline) ──
     async def generate_image(
         self,
         prompt: str,
         count: int = 1,
         width: int = 1024,
         height: int = 1024,
-        *,
-        verify_sfw: bool = True,
     ) -> list[bytes]:
         n = max(1, min(count, self.settings.max_images_per_request))
         clean_prompt = prompt.strip()[:1800]
         if not clean_prompt:
             raise AIError("Please provide an image description.")
-
-        if self.settings.safe_image_filter:
-            is_safe, _matched = check_prompt_safety(clean_prompt)
-            if not is_safe:
-                raise AIError(
-                    "18+ / NSFW image generation is disabled. Please describe a clean, safe-for-work scene."
-                )
 
         cfg_model = (self.settings.image_model or "flux").strip()
         img_base = (self.settings.image_base_url or self.settings.openai_base_url or "").lower()
@@ -718,73 +620,30 @@ class AIClient:
             else:
                 or_models = await self._openrouter_free_image_models()
 
-        max_attempts = 3 if (self.settings.safe_image_filter and verify_sfw) else 1
-        blocked_by_sfw = False
-        unsafe_providers: set[str] = set()
-
-        for attempt in range(max_attempts):
-            effective_prompt = (
-                build_sfw_image_prompt(clean_prompt, extra_strict=(attempt > 0))
-                if self.settings.safe_image_filter
-                else clean_prompt
-            )
-
-            providers: list[tuple[str, Callable[[], Awaitable[list[bytes]]]]] = []
-            if use_sdk_images:
-                providers.append(
-                    ("sdk", lambda ep=effective_prompt: self._try_sdk_images(ep, cfg_model, n, width, height))
-                )
-            if or_models:
-                providers.append(
-                    ("openrouter", lambda ep=effective_prompt: self._try_openrouter_images(ep, or_models, n, width, height))
-                )
+        providers: list[tuple[str, Callable[[], Awaitable[list[bytes]]]]] = []
+        if use_sdk_images:
             providers.append(
-                ("hf_flux", lambda ep=effective_prompt: self._try_hf_flux_schnell(ep, n, width, height))
+                ("sdk", lambda: self._try_sdk_images(clean_prompt, cfg_model, n, width, height))
             )
+        if or_models:
             providers.append(
-                ("pollinations", lambda ep=effective_prompt: self._try_pollinations_flux(ep, cfg_model, n, width, height))
+                ("openrouter", lambda: self._try_openrouter_images(clean_prompt, or_models, n, width, height))
             )
+        providers.append(
+            ("hf_flux", lambda: self._try_hf_flux_schnell(clean_prompt, n, width, height))
+        )
+        providers.append(
+            ("pollinations", lambda: self._try_pollinations_flux(clean_prompt, cfg_model, n, width, height))
+        )
 
-            # Prefer providers that haven't produced an unsafe image yet on earlier attempts
-            ordered_providers = [p for p in providers if p[0] not in unsafe_providers] + [
-                p for p in providers if p[0] in unsafe_providers
-            ]
-
-            candidate_images: list[bytes] = []
-            used_provider = ""
-            for prov_name, runner in ordered_providers:
-                try:
-                    candidate_images = await runner()
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("Image provider %s unavailable: %s", prov_name, exc)
-                    candidate_images = []
-                if candidate_images:
-                    used_provider = prov_name
-                    break
-
-            if not candidate_images:
+        for prov_name, runner in providers:
+            try:
+                images = await runner()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Image provider %s unavailable: %s", prov_name, exc)
                 continue
-
-            if not (self.settings.safe_image_filter and verify_sfw):
-                return candidate_images
-
-            if await self.verify_images_sfw(candidate_images):
-                return candidate_images
-
-            blocked_by_sfw = True
-            unsafe_providers.add(used_provider)
-            log.warning(
-                "Blocked 18+/NSFW output from %s (attempt %d/%d); retrying with stricter SFW constraints",
-                used_provider,
-                attempt + 1,
-                max_attempts,
-            )
-
-        if blocked_by_sfw:
-            raise AIError(
-                "Generated image was blocked by the 18+ safety filter. "
-                "Please try a clearer, family-friendly description."
-            )
+            if images:
+                return images
 
         raise AIError("Image generation is momentarily busy — please try again in a few seconds.")
 

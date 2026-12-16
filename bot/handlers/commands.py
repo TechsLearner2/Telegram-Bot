@@ -178,7 +178,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"🔷 Arc reactor: *stable* — uptime {up}\n"
         f"🧠 Core intelligence: `{settings.chat_model}`\n"
         f"🎬 Video engine: `{settings.video_model}` + FLUX/H.264\n"
-        f"🖼 Imagery module: `{settings.image_model}` ({'SFW shield active' if settings.safe_image_filter else 'unfiltered'})\n"
+        f"🖼 Imagery module: `{settings.image_model}`\n"
         f"🎤 Auditory processor: `Whisper / {settings.transcribe_model}`\n"
         f"🔊 Speech synthesis: `{settings.tts_model} · {settings.tts_voice}` ({'enabled' if settings.tts_enabled else 'disabled'}, {voice})\n"
         "📊 Data science: `NumPy · SciPy · pandas · scikit-learn · joblib · matplotlib`\n"
