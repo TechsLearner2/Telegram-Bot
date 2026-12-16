@@ -21,7 +21,9 @@ requirements, but the Chromium binary is a separate download.
 
 **Docker (this repo's Dockerfile):** already handled —
 `python -m playwright install --with-deps chromium` runs during the image
-build. Nothing to do.
+build, and the image sets `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright` so the
+browser installed by root at build time is discoverable by the unprivileged
+runtime user. Nothing to do.
 
 **Render native (non-Docker) service:** set the build command to:
 
