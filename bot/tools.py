@@ -855,7 +855,15 @@ class Toolbox:
             timeout = 20
 
         ws_root = self.workspace.root if self.workspace is not None else None
-        result = await asyncio.to_thread(run_python, wrap_script(code), timeout, True, ws_root)
+        result = await asyncio.to_thread(
+            run_python,
+            wrap_script(code),
+            timeout,
+            True,
+            ws_root,
+            net_mode=getattr(self.settings, "lab_network_mode", "off"),
+            net_allowlist=getattr(self.settings, "lab_target_allowlist", ()) or (),
+        )
         try:
             summary = result.summary()
             if result.files and send_document is not None:

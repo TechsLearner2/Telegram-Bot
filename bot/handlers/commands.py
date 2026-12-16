@@ -77,6 +77,7 @@ HELP_TEXT = (
     "• *Snap & solve* — send a *photo* (with or without a caption) and I'll read & solve it\n"
     "• *Create & send files* — ask for a `.pdf`, `.docx`, `.xlsx`, Python plot/chart, or code file\n"
     "• *Live web & Python* — built-in web search, webpage/PDF link reader, and Python sandbox\n"
+    "• *Ethical hacking lab* — `/lab` opens my private, MFA-gated lab (sandboxed Python, live research & browser eyes)\n"
     "• *Machine learning* — NumPy, SciPy, pandas, scikit-learn, joblib & matplotlib in the isolated Python sandbox\n"
     "• *Voice notes* — send audio/voice notes for transcription & reply; neural text-to-speech is available on demand\n\n"
     "*Commands*\n"
@@ -90,6 +91,7 @@ HELP_TEXT = (
     "/status — system diagnostics\n"
     "/memory — what I remember about you\n"
     "/lockstatus — security & passcode status\n"
+    "/lab — private ethical hacking lab (owner only; /lab status for details)\n"
     "/id — your Telegram user ID"
 )
 
