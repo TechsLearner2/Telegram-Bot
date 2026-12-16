@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import base64
 import datetime as dt
 import ipaddress
 import json
@@ -16,12 +17,14 @@ import os
 import re
 import socket
 import tempfile
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 import httpx
 
+from . import browser
 from .config import Settings
 
 log = logging.getLogger(__name__)
@@ -97,6 +100,94 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "url": {"type": "string", "description": "Full http(s) URL to fetch."}
                 },
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_open",
+            "description": (
+                "Open a URL in a real headless browser (renders JavaScript — use for web apps, "
+                "games, and JS-heavy directories that fetch_webpage cannot read). Returns the page "
+                "title, visible text, and clickable items with refs (e1, e2…). Follow up with "
+                "browser_look to actually see the screen, and browser_act to interact."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Full http(s) URL to open."}
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_act",
+            "description": (
+                "Interact with the currently open browser page. Refs (e1, e2…) come from the "
+                "latest browser_open/browser_act state and refresh after every action. Actions: "
+                "click (target = ref or visible text, or x/y pixel coords for canvas games), "
+                "type (text into target or the focused element), key (e.g. ArrowLeft, Space, "
+                "Enter, w — great for games; optional hold_ms holds the key down), scroll, wait, "
+                "back, refresh, state (re-read the page without acting), reset (fresh session)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "click", "type", "key", "scroll", "wait",
+                            "back", "refresh", "state", "reset",
+                        ],
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "Element ref (e3) or visible text to click / type into.",
+                    },
+                    "text": {"type": "string", "description": "Text to type (action=type)."},
+                    "key": {
+                        "type": "string",
+                        "description": "Key name (action=key), e.g. ArrowLeft, Space, Enter, w.",
+                    },
+                    "hold_ms": {"type": "integer", "description": "Hold the key this long (action=key)."},
+                    "x": {"type": "integer", "description": "Pixel X for action=click (canvas games)."},
+                    "y": {"type": "integer", "description": "Pixel Y for action=click (canvas games)."},
+                    "amount": {
+                        "type": "integer",
+                        "description": "Scroll pixels (action=scroll) or milliseconds (action=wait).",
+                    },
+                    "enter": {"type": "boolean", "description": "Press Enter after typing."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_look",
+            "description": (
+                "Take a screenshot of the open page — your eyes. The PNG is sent to the user and "
+                "a vision model describes the exact screen (elements with pixel positions) so you "
+                "can plan the next click or key press. Use after browser_open and after important "
+                "browser_act calls, especially for games, popups, and anything visual."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "What to look for, e.g. 'what is my score and where is the start button?'",
+                    },
+                    "share": {
+                        "type": "boolean",
+                        "description": "Send the screenshot to the user too (default true). false = look silently.",
+                    },
+                },
             },
         },
     },
@@ -440,6 +531,16 @@ def safe_calculate(expression: str) -> str:
 
 
 # ── Remote lookups (Tavily + keyless DuckDuckGo + Wikipedia fallback) ──
+def _opt_int(value: Any) -> int | None:
+    """Coerce an optional tool argument to int (None when absent/invalid)."""
+    try:
+        if value is None or value == "":
+            return None
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 async def _web_search(query: str, settings: Settings) -> str:
     # 1. Paid/configured Tavily lane if present
     if settings.tavily_api_key:
@@ -635,6 +736,8 @@ class Toolbox:
         ]
         if self.user_id is None or not self.settings.workspace_enabled:
             schemas = [s for s in schemas if not s["function"]["name"].startswith("workspace_")]
+        if not self.settings.browser_enabled:
+            schemas = [s for s in schemas if not s["function"]["name"].startswith("browser_")]
         if self.google is not None:
             schemas.extend(self.google.schemas())
         return schemas
@@ -667,6 +770,12 @@ class Toolbox:
                 if not url.startswith(("http://", "https://")):
                     return "URL must start with http:// or https://"
                 return await _fetch_webpage(url)
+            if name == "browser_open":
+                return await self._browser_open(arguments)
+            if name == "browser_act":
+                return await self._browser_act(arguments)
+            if name == "browser_look":
+                return await self._browser_look(arguments, send_document)
             if name == "run_python":
                 return await self._run_python(arguments, send_document)
             if name == "create_document":
@@ -836,6 +945,107 @@ class Toolbox:
                 pass
         await send_document(tmp, filename)
         return f"Created and sent '{filename}' to the user in chat."
+
+    # ── Browser "eyes" (open sites, interact, screenshot + vision) ──
+
+    def _browser_guard(self) -> str | None:
+        if not self.settings.browser_enabled:
+            return "Browser tools are disabled on this bot (BROWSER_ENABLED=off)."
+        return None
+
+    async def _browser_open(self, arguments: dict[str, Any]) -> str:
+        if (disabled := self._browser_guard()) is not None:
+            return disabled
+        url = str(arguments.get("url", "")).strip()
+        if not url:
+            return "No URL provided."
+        if not url.startswith(("http://", "https://")):
+            if "." not in url:
+                return "URL must start with http:// or https://"
+            url = "https://" + url  # perchance.org → https://perchance.org
+        try:
+            state = await browser.open_url(url)
+        except browser.BrowserError as exc:
+            return str(exc)
+        except ValueError as exc:  # anti-SSRF validator
+            return f"Cannot open that URL: {exc}"
+        except Exception as exc:  # noqa: BLE001
+            log.exception("browser_open failed")
+            return f"Browser failed to open the page: {exc}"
+        return browser.format_state(state)
+
+    async def _browser_act(self, arguments: dict[str, Any]) -> str:
+        if (disabled := self._browser_guard()) is not None:
+            return disabled
+        action = str(arguments.get("action", "")).strip()
+        try:
+            state, note = await browser.act(
+                action,
+                target=str(arguments.get("target") or "") or None,
+                text=str(arguments.get("text") or "") or None,
+                key=str(arguments.get("key") or "") or None,
+                hold_ms=_opt_int(arguments.get("hold_ms")),
+                x=_opt_int(arguments.get("x")),
+                y=_opt_int(arguments.get("y")),
+                amount=_opt_int(arguments.get("amount")),
+                enter=bool(arguments.get("enter", False)),
+            )
+        except browser.BrowserError as exc:
+            return str(exc)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("browser_act failed")
+            return f"Browser action failed: {exc}"
+        if state is None:
+            return note or "Done."
+        return browser.format_state(state, note=note)
+
+    async def _browser_look(
+        self,
+        arguments: dict[str, Any],
+        send_document: Optional[Callable[[str, str], Awaitable[None]]],
+    ) -> str:
+        if (disabled := self._browser_guard()) is not None:
+            return disabled
+        question = str(arguments.get("question", "")).strip()
+        share = bool(arguments.get("share", True))
+        try:
+            png = await browser.screenshot()
+        except browser.BrowserError as exc:
+            return str(exc)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("browser_look screenshot failed")
+            return f"Could not take a screenshot: {exc}"
+
+        shared = False
+        if share and send_document is not None and png:
+            fd, path = tempfile.mkstemp(prefix="screen_", suffix=".png")
+            os.close(fd)
+            try:
+                Path(path).write_bytes(png)
+                await send_document(path, f"screen_{int(time.time())}.png")
+                shared = True
+            except Exception:  # noqa: BLE001 — never fail the look over delivery
+                log.warning("Could not send screenshot to the user", exc_info=True)
+            finally:
+                Path(path).unlink(missing_ok=True)
+
+        from .deps import get_services
+
+        data_url = "data:image/png;base64," + base64.b64encode(png or b"").decode("ascii")
+        prompt = (
+            "This is a live screenshot of a headless web browser (1280x720 viewport). "
+            "Describe exactly what is on screen: the page/game state, key elements with "
+            "approximate pixel coordinates (x,y) so I can click them, any popups/errors, "
+            "and what to do next to make progress."
+        )
+        if question:
+            prompt += f" Focus: {question}"
+        try:
+            description = await get_services().ai.chat("", [], prompt, image_data_url=data_url)
+        except Exception as exc:  # noqa: BLE001
+            description = f"(vision description unavailable: {exc})"
+        where = "sent to the user" if shared else "captured (not shared)"
+        return f"Screenshot {where}.\n\nVision: {description}"
 
     async def _generate_video_tool(
         self,
