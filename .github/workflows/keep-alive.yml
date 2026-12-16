@@ -1,0 +1,39 @@
+# Ping the Render service's /health endpoint every 10 minutes so a
+# free-tier service never stays asleep: the first request wakes it, and
+# repeated traffic keeps it awake. The in-app keep-alive (keepalive.py)
+# prevents sleep while the process runs; this workflow also wakes a
+# service that already spun down.
+name: Keep Render awake
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping service health endpoint
+        env:
+          KEEP_ALIVE_URL: ${{ vars.KEEP_ALIVE_URL }}
+        run: |
+          if [ -z "$KEEP_ALIVE_URL" ]; then
+            echo "::error::Repository variable KEEP_ALIVE_URL is not set. Add it under Settings → Secrets and variables → Actions → Variables, e.g. https://your-service.onrender.com/health"
+            exit 1
+          fi
+          # A cold start can take ~60s; try twice so a sleeping service still wakes.
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "$KEEP_ALIVE_URL" || true)
+          if [ "$code" != "200" ]; then
+            echo "First attempt got HTTP ${code:-none}; retrying once in 15s..."
+            sleep 15
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "$KEEP_ALIVE_URL" || true)
+          fi
+          if [ "$code" != "200" ]; then
+            echo "::error::Health check failed for $KEEP_ALIVE_URL (HTTP ${code:-none})"
+            exit 1
+          fi
+          echo "OK: $KEEP_ALIVE_URL is awake (HTTP 200)"

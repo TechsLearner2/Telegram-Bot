@@ -7,6 +7,7 @@ import os
 import threading
 import time
 
+import keepalive
 from app_web import serve
 
 log = logging.getLogger("telegram-ai-bot")
@@ -70,6 +71,7 @@ def main() -> None:
 
     port = int(os.environ.get("PORT", "10000"))
     threading.Thread(target=_run_bot, name="telegram-bot", daemon=True).start()
+    keepalive.start()  # ping our own /health so Render never spins the service down
     serve(port)  # the main thread owns the web listener
 
 

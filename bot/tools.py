@@ -285,9 +285,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_video",
             "description": (
-                "Generate and send a safe-for-work (SFW) MP4 video directly to the user in Telegram "
+                "Generate and send an MP4 video directly to the user in Telegram "
                 "from a visual description. Call this ONCE whenever the user asks to create, render, "
-                "make, or animate a video clip. Never generate 18+/NSFW content."
+                "make, or animate a video clip."
             ),
             "parameters": {
                 "type": "object",
@@ -295,8 +295,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "prompt": {
                         "type": "string",
                         "description": (
-                            "Clean, family-friendly visual & motion description of the scene, "
-                            "camera movement, modest attire (if people appear), lighting, and atmosphere."
+                            "Visual & motion description of the scene, "
+                            "camera movement, lighting, and atmosphere."
                         ),
                     },
                 },
@@ -309,9 +309,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "generate_image",
             "description": (
-                "Generate and send a safe-for-work (SFW) AI image/illustration directly to the user "
+                "Generate and send an AI image/illustration directly to the user "
                 "in Telegram when the user asks in chat to draw, paint, or generate a picture/photo/logo. "
-                "Call this ONCE per requested image (do not loop). Never generate 18+/NSFW content."
+                "Call this ONCE per requested image (do not loop)."
             ),
             "parameters": {
                 "type": "object",
@@ -319,8 +319,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "prompt": {
                         "type": "string",
                         "description": (
-                            "Detailed, safe-for-work visual prompt (modest attire if characters appear; "
-                            "never nude, revealing, or 18+)."
+                            "Detailed visual prompt describing the subject, scene, style, and lighting."
                         ),
                     },
                 },
@@ -573,31 +572,19 @@ class Toolbox:
         settings: Settings,
         user_id: int | None = None,
         *,
-        origin_prompt: str = "",
         allowed_tools: set[str] | None = None,
         privacy_mode: bool = False,
     ) -> None:
         self.settings = settings
         self.user_id = user_id
-        self.origin_prompt = origin_prompt or ""
         self.allowed_tools = set(allowed_tools) if allowed_tools is not None else None
         self.privacy_mode = privacy_mode
         self._workspace = None
         self._google = None
         self._images_generated: int = 0
         self._videos_generated: int = 0
-        self._media_safety_locked: bool = False
         self._seen_image_prompts: set[str] = set()
         self._seen_video_prompts: set[str] = set()
-
-    def _origin_utterance(self) -> str:
-        """Extract the user's own message text (stripping '[Replying to ...]' headers)."""
-        raw = (self.origin_prompt or "").strip()
-        if not raw:
-            return ""
-        # Strip leading reply/quote context headers produced by util.message_context()
-        cleaned = re.sub(r"^(?:\[[^\]]+\]\s*\n+)+", "", raw).strip()
-        return cleaned[:2000]
 
     @property
     def workspace(self):
@@ -850,27 +837,6 @@ class Toolbox:
         await send_document(tmp, filename)
         return f"Created and sent '{filename}' to the user in chat."
 
-    def _precheck_media_safety(self, prompt: str, kind: str) -> str | None:
-        """Enforce turn-wide safety lockout and screen both tool prompt & origin user text."""
-        if self._media_safety_locked:
-            return (
-                f"{kind.capitalize()} generation is locked for this turn due to the 18+/NSFW safety policy. "
-                "Do not call generate_image or generate_video again; reply to the user politely."
-            )
-        if self.settings.safe_image_filter:
-            from .safety import check_prompt_safety
-
-            ok_tool, _ = check_prompt_safety(prompt)
-            origin = self._origin_utterance()
-            ok_origin, _ = check_prompt_safety(origin) if origin else (True, None)
-            if not ok_tool or not ok_origin:
-                self._media_safety_locked = True
-                return (
-                    f"{kind.capitalize()} generation refused: 18+ / NSFW content is disabled. "
-                    "Do not retry or rephrase."
-                )
-        return None
-
     async def _generate_video_tool(
         self,
         arguments: dict[str, Any],
@@ -881,10 +847,6 @@ class Toolbox:
             return "No video prompt provided."
         if send_document is None:
             return "Video delivery is unavailable in this context."
-
-        blocked = self._precheck_media_safety(prompt, "video")
-        if blocked:
-            return blocked
 
         norm_key = re.sub(r"\s+", " ", prompt.lower()).strip()
         if norm_key in self._seen_video_prompts:
@@ -910,8 +872,6 @@ class Toolbox:
         try:
             mp4_bytes = await services.ai.generate_video(prompt)
         except AIError as exc:
-            if any(k in str(exc).lower() for k in ("18+", "nsfw", "safety")):
-                self._media_safety_locked = True
             return f"Video generation refused: {exc} Do not retry."
 
         self._seen_video_prompts.add(norm_key)
@@ -942,10 +902,6 @@ class Toolbox:
         if send_document is None:
             return "Image delivery is unavailable in this context."
 
-        blocked = self._precheck_media_safety(prompt, "image")
-        if blocked:
-            return blocked
-
         norm_key = re.sub(r"\s+", " ", prompt.lower()).strip()
         if norm_key in self._seen_image_prompts:
             return (
@@ -970,8 +926,6 @@ class Toolbox:
         try:
             images = await services.ai.generate_image(prompt, count=1)
         except AIError as exc:
-            if any(k in str(exc).lower() for k in ("18+", "nsfw", "safety")):
-                self._media_safety_locked = True
             return f"Image generation refused: {exc} Do not retry."
 
         self._seen_image_prompts.add(norm_key)
