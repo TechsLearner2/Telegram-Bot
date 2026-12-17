@@ -161,7 +161,7 @@ async def test_wrong_codes_are_rate_limited(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.asyncio
-async def test_lab_confirmation_is_bound_to_current_message(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_lab_confirmation_reports_removal_instead_of_activating(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(lab, "get_services", _services)
     query = SimpleNamespace(
         data="lab:confirm",
@@ -179,12 +179,12 @@ async def test_lab_confirmation_is_bound_to_current_message(monkeypatch: pytest.
         bot=SimpleNamespace(delete_message=AsyncMock()),
     )
     await lab.callback(update, context)
-    assert context.user_data[lab.MODE_UNTIL] > lab.time.time()
-    assert lab.PENDING_UNTIL not in context.user_data
-    for task in tuple(context.application.bot_data.get("_lab_tasks", ())):
-        task.cancel()
-    await asyncio.gather(*tuple(context.application.bot_data.get("_lab_tasks", ())), return_exceptions=True)
+    # A valid confirmation no longer activates lab mode: removal notice instead.
+    assert lab.MODE_UNTIL not in context.user_data
+    query.answer.assert_awaited_once()
+    assert "removed" in str(query.answer.call_args.args[0])
 
+    # A stale binding is still rejected before the removal notice.
     stale = SimpleNamespace(
         user_data={
             lab.PENDING_UNTIL: lab.time.time() + 60,
@@ -197,6 +197,7 @@ async def test_lab_confirmation_is_bound_to_current_message(monkeypatch: pytest.
     await lab.callback(update, stale)
     assert lab.MODE_UNTIL not in stale.user_data
     query.answer.assert_awaited_once()
+    assert "expired" in str(query.answer.call_args.args[0])
 
 
 @pytest.mark.asyncio

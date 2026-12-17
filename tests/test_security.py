@@ -38,7 +38,6 @@ from bot.workspace import Workspace
 
 def _make_settings(tmp_path: Path, **overrides) -> Settings:
     defaults = dict(
-        openai_api_key="sk-test-secret-key",
         workspace_dir=tmp_path / "workspaces",
         workspace_enabled=True,
         google_token_file=tmp_path / "google_token.json",

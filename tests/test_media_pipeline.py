@@ -58,25 +58,8 @@ def test_animated_gif_flattened_to_first_frame_on_normalization() -> None:
 
 
 @pytest.mark.asyncio
-async def test_generate_image_falls_through_providers_without_verification() -> None:
-    """The simplified pipeline returns the first provider's images with no SFW gate."""
-    cfg = Settings(openai_api_key="sk-or-test")
-    client = AIClient(cfg)
-    img = normalize_raster_image(_sample_image_bytes())
-    assert img
-
-    client._openrouter_free_image_models = AsyncMock(return_value=[])  # type: ignore[method-assign]
-    client._try_hf_flux_schnell = AsyncMock(side_effect=RuntimeError("provider down"))  # type: ignore[method-assign]
-    client._try_pollinations_flux = AsyncMock(return_value=[img])  # type: ignore[method-assign]
-
-    out = await client.generate_image("a warrior in a medieval castle")
-    assert out == [img]
-    client._try_pollinations_flux.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_generate_video_rejects_corrupt_init_photo() -> None:
-    cfg = Settings(openai_api_key="sk-or-test")
+    cfg = Settings()
     client = AIClient(cfg)
     with pytest.raises(AIError, match="invalid or unreadable"):
         await generate_video_mp4(client, cfg, "gentle clouds", init_image_bytes=b"corrupt_bytes")
@@ -84,7 +67,7 @@ async def test_generate_video_rejects_corrupt_init_photo() -> None:
 
 @pytest.mark.asyncio
 async def test_toolbox_caps_and_deduplicates_image_tool_calls() -> None:
-    cfg = Settings(openai_api_key="sk-or-test", max_images_per_request=2)
+    cfg = Settings(max_images_per_request=2)
     tb = Toolbox(cfg, user_id=12345)
     valid = normalize_raster_image(_sample_image_bytes())
     assert valid
@@ -119,7 +102,6 @@ async def test_image_and_video_handlers_prevent_concurrent_quota_bypass_and_trun
     tmp_path: Path,
 ) -> None:
     cfg = Settings(
-        openai_api_key="sk-or-test",
         daily_image_limit=1,
         database_path=tmp_path / "bot.db",
         workspace_dir=tmp_path / "ws",

@@ -393,36 +393,14 @@ async def command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await ephemeral_reply(update, context, "🧪 Ethical lab mode is already on. It expires after 20 minutes idle; use /lab off to end it.")
         return
 
-    services = get_services()
-    if not services.settings.lab_access_code_hash or not services.settings.lab_totp_secret:
-        await ephemeral_reply(
-            update,
-            context,
-            "🔐 Lab access is locked. Configure LAB_OWNER_ID, a random LAB_ACCESS_CODE (32+ characters), and a valid LAB_TOTP_SECRET (16+ decoded bytes) in the service environment.",
-        )
-        return
-    lock_until = float(data.get(CHALLENGE_LOCK_UNTIL, 0) or 0)
-    try:
-        failures = _recent_lab_factor_failures(services, services.settings.lab_owner_id)
-        if len(failures) >= MAX_CODE_ATTEMPTS:
-            lock_until = max(lock_until, max(int(row["created_at"]) for row in failures) + CODE_LOCKOUT_SECONDS)
-            data[CHALLENGE_LOCK_UNTIL] = lock_until
-    except Exception as exc:  # noqa: BLE001 - fail closed if security state cannot be read
-        log.error("Could not verify lab access lockout state (%s)", type(exc).__name__)
-        await ephemeral_reply(update, context, "🔐 Lab access is temporarily unavailable; security state could not be verified.")
-        return
-    if lock_until > time.time():
-        await ephemeral_reply(update, context, "🔐 Access is temporarily locked after too many incorrect codes. Try again later.")
-        return
-
-    data.pop(MODE_EXPIRED, None)
-    data[CHALLENGE_UNTIL] = time.time() + CODE_CHALLENGE_SECONDS
-    data[CHALLENGE_STEP] = "access_code"
     await ephemeral_reply(
         update,
         context,
-        "🔑 First factor: send the lab access code within 90 seconds. After that, enter the current 6-digit Google Authenticator code. Access also requires your configured owner ID and private chat; this is an application gate, not a host firewall. Five failed factors trigger a breach alert and a 15-minute lockout. The bot attempts immediate deletion, but Telegram may retain copies. Never send codes in a group.",
+        "🧪 Lab mode has been removed — it depended on ADHITHIYA's AI brain, which is "
+        "gone. /lab status still reports sandbox policy, and /lab off still clears any "
+        "leftover session.",
     )
+    return
 
 
 async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -445,28 +423,8 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer("This confirmation expired. Use /lab to request a new one.", show_alert=True)
         return
 
-    data.pop(PENDING_UNTIL, None)
-    data.pop(PENDING_MESSAGE, None)
-    if query.data == "lab:confirm":
-        data[MODE_UNTIL] = time.time() + IDLE_TIMEOUT_SECONDS
-        data[MODE_HISTORY] = []
-        data.pop(MODE_EXPIRED, None)
-        _schedule_expiry(context)
-        text = (
-            f"✅ Ethical lab mode is on — read-only public web research, browser eyes, and the "
-            f"Python sandbox. {_network_notice()} Only test targets you own or are authorized "
-            "to assess. Use /lab off to clear the volatile session now."
-        )
-    else:
-        clear(context)
-        text = "Cancelled. Ethical lab mode remains off."
-    await query.answer()
-    if query.message:
-        try:
-            await query.message.edit_text(text)
-        except Exception:  # noqa: BLE001
-            pass
-        track_message(context, query.message)
+    await query.answer("Lab mode has been removed with the AI brain.", show_alert=True)
+    return
 
 
 async def _delete_code_message(message: Message) -> None:

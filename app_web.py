@@ -87,47 +87,14 @@ SYSTEM = (
 
 
 def ai_reply_async(user_text: str) -> None:
-    """Run one shared-config chat completion; store a safe failure message if it fails."""
+    """AI removed: post the standing removal notice instead of calling a provider."""
     def run() -> None:
-        try:
-            from openai import OpenAI  # lazy: supplied by the bot's dependencies
-
-            client = OpenAI(
-                api_key=settings.openai_api_key,
-                base_url=settings.openai_base_url,
-                timeout=30.0,
-                max_retries=1,
-            )
-            with _lock:
-                msgs = load_msgs()
-            hist = [
-                {
-                    "role": "assistant" if m["from"] == "adhithiya" else "user",
-                    "content": m["text"],
-                }
-                for m in msgs
-                if m.get("kind") == "text" and m.get("text")
-            ][-12:]
-            messages = [{"role": "system", "content": SYSTEM}, *hist]
-            answer = ""
-            for attempt in range(2):
-                response = client.chat.completions.create(
-                    model=settings.chat_model,
-                    messages=messages,
-                    max_tokens=500,
-                    temperature=0.7,
-                )
-                answer = (response.choices[0].message.content or "").strip()
-                if answer:
-                    break
-                if attempt == 0:
-                    messages.append({"role": "system", "content": "Reply in plain text with one short response."})
-            if not answer:
-                answer = "⚠️ The AI service returned an empty reply. Please try again in a moment."
-        except Exception:  # noqa: BLE001 — details stay in server logs, not the chat
-            log.exception("WAR CHAT AI request failed")
-            answer = "⚠️ I hit an AI hiccup. Please try again in a moment."
-        add_msg("adhithiya", "text", answer)
+        add_msg(
+            "adhithiya",
+            "text",
+            "⚠️ ADHITHIYA's AI has been removed — this room no longer thinks. "
+            "The Telegram bot still works, commands only.",
+        )
 
     threading.Thread(target=run, name="warchat-ai-reply", daemon=True).start()
 

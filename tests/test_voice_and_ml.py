@@ -1,18 +1,15 @@
 """Regression tests for the voice-fix and scientific Python sandbox integration."""
 from __future__ import annotations
 
-import asyncio
 import io
 import wave
 
 from bot.ai import (
-    AIClient,
     EDGE_VOICE_MAP,
     _clean_transcript_text,
     _transcode_mp3_to_ogg_sync,
     resolve_edge_voice,
 )
-from bot.config import Settings
 from bot.sandbox import run_python
 from bot.util import speech_text
 
@@ -56,18 +53,6 @@ def test_wave_audio_transcodes_to_native_telegram_ogg() -> None:
     ogg, filename = _transcode_mp3_to_ogg_sync(wav_buffer.getvalue())
     assert filename == "voice.ogg"
     assert ogg.startswith(b"OggS")
-
-
-def test_edge_tts_is_selected_when_configured() -> None:
-    settings = Settings(tts_model="edge-tts", tts_voice="onyx")
-    client = AIClient(settings)
-    async def fake_edge(text: str) -> bytes:
-        assert text == "Hello, boss."
-        return b"fake mp3"
-    client._synthesize_edge = fake_edge  # type: ignore[method-assign]
-    result = asyncio.run(client.synthesize("Hello, boss."))
-    assert result == b"fake mp3"
-
 
 def test_scientific_and_ml_stack_runs_in_restricted_sandbox() -> None:
     result = run_python(

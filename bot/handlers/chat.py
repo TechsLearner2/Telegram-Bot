@@ -19,7 +19,8 @@ from .speech import auto_voice_enabled, send_spoken
 log = logging.getLogger(__name__)
 
 WELCOME_NUDGE = (
-    "👋 I'm your AI assistant. Just send me a message — or try /help to see what I can do."
+    "👋 ADHITHIYA's AI brain has been removed — I'm commands-only now. "
+    "Send /help to see what still works."
 )
 BRAIN_CONTEXT_MAX_CHARS = 8_000
 

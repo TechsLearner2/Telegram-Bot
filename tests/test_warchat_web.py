@@ -129,40 +129,16 @@ def test_public_ui_opens_automatically_and_reports_network_failures() -> None:
     assert "X-Token" not in page
 
 
-def test_web_ai_retries_one_empty_reply_then_saves_answer(monkeypatch) -> None:
-    import sys
-    from types import SimpleNamespace
-
-    calls = []
+def test_web_ai_posts_removal_notice_instead_of_calling_provider(monkeypatch) -> None:
     saved = []
     completed = threading.Event()
-    responses = ["", "Recovered answer"]
-
-    class FakeOpenAI:
-        def __init__(self, **_kwargs):
-            self.chat = SimpleNamespace(
-                completions=SimpleNamespace(create=self.create_completion)
-            )
-
-        def create_completion(self, **_kwargs):
-            calls.append(True)
-            content = responses.pop(0)
-            return SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
-            )
 
     def save_message(*args):
         saved.append(args)
         completed.set()
 
-    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=FakeOpenAI))
-    monkeypatch.setattr(app_web, "load_msgs", lambda: [
-        {"from": "tatharaj", "kind": "text", "text": "hello"}
-    ])
     monkeypatch.setattr(app_web, "add_msg", save_message)
-
     app_web.ai_reply_async("hello")
-
     assert completed.wait(timeout=3)
-    assert len(calls) == 2
-    assert saved[-1][0:3] == ("adhithiya", "text", "Recovered answer")
+    assert saved[0][0:2] == ("adhithiya", "text")
+    assert "removed" in saved[0][2]
