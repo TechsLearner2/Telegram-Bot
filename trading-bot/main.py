@@ -1,6 +1,7 @@
 """Entrypoint: health server + Telegram bot + executor loop."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sys
@@ -94,7 +95,11 @@ def main() -> int:
 
 def _make_post_init(executor: TradingExecutor, settings, store: Store):
     async def post_init(application) -> None:
-        application.create_task(executor.run())
+        # Plain asyncio task (kept in bot_data): Application.create_task in
+        # post_init warns that it won't be auto-awaited, and we want an
+        # explicit await in post_shutdown for a clean exit.
+        task = asyncio.create_task(executor.run())
+        application.bot_data["_executor_task"] = task
         if store.killed:
             state = "Trading is HALTED — send /resume to arm."
         else:
@@ -113,9 +118,15 @@ def _make_post_init(executor: TradingExecutor, settings, store: Store):
 
 def _make_post_shutdown(store: Store):
     async def post_shutdown(application) -> None:
-        executor = application.bot_data.get("services")
-        if executor is not None and getattr(executor, "executor", None):
-            executor.executor.stop()
+        services = application.bot_data.get("services")
+        if services is not None and getattr(services, "executor", None):
+            services.executor.stop()
+        task = application.bot_data.get("_executor_task")
+        if task is not None:
+            try:
+                await asyncio.wait_for(task, timeout=5)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+                task.cancel()
         store.log_event("shutdown", "bot shutting down")
         store.close()
 
