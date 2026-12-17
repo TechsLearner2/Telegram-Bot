@@ -265,3 +265,19 @@ async def test_build_state_block_reports_kill_switch_and_degrades_gracefully():
     assert "Positions: AAPL x3" in block
     assert "Signal NVDA:" in block
     assert "[kill]" in block
+
+
+@pytest.mark.asyncio
+async def test_hung_state_gathering_times_out_with_visible_reply(monkeypatch):
+    services = _services(ai_key="sk-test")
+
+    async def hang(*args, **kwargs):
+        await __import__("asyncio").sleep(5)
+
+    monkeypatch.setattr(ai, "build_state_block", hang)
+    monkeypatch.setattr(ai, "STATE_TIMEOUT_SECONDS", 0.01)
+
+    update = _update()
+    await ai.cmd_ai(update, _context(services, ["question"]))
+    text = await _reply_text(update)
+    assert "timed out" in text
