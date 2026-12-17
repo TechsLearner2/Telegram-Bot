@@ -1,0 +1,267 @@
+"""/ai advisor: owner gate, configuration gate, and the read-only contract."""
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+
+from tradebot import ai
+from tradebot.config import Settings
+from tradebot.store import Store
+
+OWNER = 7
+
+
+def _update(uid: int = OWNER):
+    message = SimpleNamespace(
+        reply_text=AsyncMock(),
+        chat=SimpleNamespace(send_action=AsyncMock()),
+    )
+    return SimpleNamespace(
+        effective_user=SimpleNamespace(id=uid, username="owner", first_name="Owner"),
+        effective_message=message,
+        effective_chat=SimpleNamespace(id=uid, type="private"),
+        callback_query=None,
+    )
+
+
+def _context(services, args=None):
+    return SimpleNamespace(bot_data={"services": services}, args=args or [])
+
+
+class Client:
+    """Minimal fake for the read-only advisor."""
+
+    def balance(self):
+        return 10_000.0
+
+    def positions(self):
+        return {"AAPL": 3.0}
+
+    def open_orders(self):
+        return []
+
+    def bars(self, symbol, timespan, count):
+        closes = [100.0 - i for i in range(40)] + [60.0 + i for i in range(40)]
+        return [
+            {"time": i, "open": c, "high": c, "low": c, "close": c, "volume": 1}
+            for i, c in enumerate(closes)
+        ]
+
+
+def _services(**overrides):
+    base = dict(
+        telegram_token="t",
+        owner_id=OWNER,
+        webull_app_key="k",
+        webull_app_secret="s",
+        region="us",
+        sandbox_host="api.sandbox.webull.com",
+    )
+    base.update(overrides)
+    return SimpleNamespace(
+        settings=Settings(**base),
+        client=Client(),
+        store=Store(":memory:"),
+        executor=MagicMock(),
+    )
+
+
+async def _reply_text(update):
+    update.effective_message.reply_text.assert_awaited()
+    return update.effective_message.reply_text.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_non_owner_is_denied():
+    services = _services(ai_key="sk-test")
+    update = _update(uid=999)
+    await ai.cmd_ai(update, _context(services, ["hello"]))
+    text = await _reply_text(update)
+    assert text == "Not authorized."
+
+
+@pytest.mark.asyncio
+async def test_usage_when_question_missing():
+    services = _services(ai_key="sk-test")
+    update = _update()
+    await ai.cmd_ai(update, _context(services, []))
+    text = await _reply_text(update)
+    assert "Usage: /ai <question>" in text
+
+
+@pytest.mark.asyncio
+async def test_unconfigured_replies_not_configured_without_any_work(monkeypatch):
+    services = _services(ai_key="")  # default: AI_KEY unset
+    build = AsyncMock()
+    ask = AsyncMock()
+    monkeypatch.setattr(ai, "build_state_block", build)
+    monkeypatch.setattr(ai, "ask_advisor", ask)
+
+    update = _update()
+    await ai.cmd_ai(update, _context(services, ["what", "now?"]))
+    text = await _reply_text(update)
+    assert "not configured" in text
+    build.assert_not_awaited()
+    ask.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_success_forwards_answer_and_live_state(monkeypatch):
+    services = _services(ai_key="sk-test")
+    services.store.set_kill(False)
+    services.store.log_event("boot", "sandbox region=us")
+    captured = {}
+
+    async def fake_ask(services_arg, question, state_block, **kwargs):
+        captured["question"] = question
+        captured["state"] = state_block
+        return "Keep an eye on the NVDA cross; nothing actionable."
+
+    monkeypatch.setattr(ai, "ask_advisor", fake_ask)
+
+    update = _update()
+    await ai.cmd_ai(update, _context(services, ["is", "NVDA", "risky", "here?"]))
+    text = await _reply_text(update)
+
+    assert text == "Keep an eye on the NVDA cross; nothing actionable."
+    assert captured["question"] == "is NVDA risky here?"
+    state = captured["state"]
+    assert "LIVE STATE" in state
+    assert "10,000.00" in state          # equity from the fake client
+    assert "AAPL x3" in state            # open position
+    assert "SMA(20/50)" in state         # strategy context
+    assert "Signal AAPL:" in state       # per-symbol signal
+    assert "Kill switch: off" in state
+    assert "[boot]" in state             # recent event log
+
+
+@pytest.mark.asyncio
+async def test_executor_is_never_touched_and_question_is_audited(monkeypatch):
+    services = _services(ai_key="sk-test")
+    monkeypatch.setattr(ai, "ask_advisor", AsyncMock(return_value="ok"))
+
+    update = _update()
+    await ai.cmd_ai(update, _context(services, ["question"]))
+
+    # The advisor has no execution surface at all.
+    assert services.executor.mock_calls == []
+    # Audit trail: exactly one store event, kind "ai".
+    kinds = [kind for _ts, kind, _detail in services.store.recent_events(10)]
+    assert kinds == ["ai"]
+
+
+@pytest.mark.asyncio
+async def test_provider_failure_replies_gracefully(monkeypatch):
+    services = _services(ai_key="sk-test")
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(ai, "ask_advisor", boom)
+    update = _update()
+    await ai.cmd_ai(update, _context(services, ["question"]))
+    text = await _reply_text(update)
+    assert text.startswith("🤖 AI request failed")
+    assert "connection refused" in text
+
+
+@pytest.mark.asyncio
+async def test_http_status_failure_replies_with_hint(monkeypatch):
+    services = _services(ai_key="sk-test")
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    response = httpx.Response(401, request=request)
+
+    async def unauthorized(*args, **kwargs):
+        raise httpx.HTTPStatusError("401", request=request, response=response)
+
+    monkeypatch.setattr(ai, "ask_advisor", unauthorized)
+    update = _update()
+    await ai.cmd_ai(update, _context(services, ["question"]))
+    text = await _reply_text(update)
+    assert "HTTP 401" in text
+    assert "AI_KEY" in text
+
+
+def test_system_prompt_hard_rule_is_advisory_only():
+    prompt = ai.SYSTEM_PROMPT
+    assert "ADVISE ONLY" in prompt
+    assert "kill switch" in prompt
+    assert "will not act on your reply" in prompt
+
+
+@pytest.mark.asyncio
+async def test_ask_advisor_posts_hard_rule_and_parses_answer():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers.get("authorization")
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"role": "assistant", "content": "  Hold.  "}}
+                ]
+            },
+        )
+
+    services = _services(ai_key="sk-or-secret", ai_model="test/model")
+    answer = await ai.ask_advisor(
+        services,
+        "should I worry?",
+        "LIVE STATE — fake",
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert answer == "Hold."
+    assert seen["url"].endswith("/chat/completions")
+    assert seen["auth"] == "Bearer sk-or-secret"
+    body = seen["body"]
+    assert body["model"] == "test/model"
+    system_msg = body["messages"][0]
+    assert system_msg["role"] == "system"
+    assert "ADVISE ONLY" in system_msg["content"]
+    user_msg = body["messages"][1]
+    assert "LIVE STATE — fake" in user_msg["content"]
+    assert "OWNER QUESTION: should I worry?" in user_msg["content"]
+
+
+@pytest.mark.asyncio
+async def test_ask_advisor_http_error_propagates_for_cmd_handling():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"error": "rate limited"})
+
+    services = _services(ai_key="sk-test")
+    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+        await ai.ask_advisor(
+            services,
+            "q",
+            "state",
+            transport=httpx.MockTransport(handler),
+        )
+    assert excinfo.value.response.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_build_state_block_reports_kill_switch_and_degrades_gracefully():
+    services = _services(ai_key="sk-test")
+    services.store.set_kill(True)
+    services.store.log_event("kill", "kill switch engaged via /kill")
+
+    # One flaky call must not break the snapshot.
+    def broken_balance():
+        raise RuntimeError("api down")
+
+    services.client.balance = broken_balance
+    block = await ai.build_state_block(services)
+
+    assert "Equity: unavailable (api down)" in block
+    assert "Kill switch: ACTIVE" in block
+    assert "Positions: AAPL x3" in block
+    assert "Signal NVDA:" in block
+    assert "[kill]" in block

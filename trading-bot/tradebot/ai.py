@@ -1,0 +1,221 @@
+"""/ai — owner-only trading advisor over live SANDBOX state.
+
+Design contract (hard rule):
+  The model only READS state and produces analysis. This module has no
+  import of, and no reference to, order placement, cancellation, or the
+  kill switch — even a fully successful reply cannot move money (play
+  money). Execution stays exclusively in executor.py / handlers.py
+  commands that the owner invokes explicitly.
+
+Configuration (all optional — unconfigured simply disables /ai):
+  AI_KEY       OpenRouter-compatible API key (required for /ai to answer)
+  AI_BASE_URL  default https://openrouter.ai/api/v1
+  AI_MODEL     default openrouter/free
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import httpx
+from telegram import Update
+from telegram.ext import ContextTypes
+
+from .executor import is_market_hours
+from .handlers import _authorized, _deny, _services
+from .strategy import generate_signal
+
+logger = logging.getLogger("tradebot.ai")
+
+SYSTEM_PROMPT = (
+    "You are the trading advisor inside a Webull SANDBOX paper-trading bot "
+    "(play money, simulated fills, delayed data).\n"
+    "HARD RULES:\n"
+    "1. You ADVISE ONLY. Never instruct anyone to execute, cancel, or schedule "
+    "an order, and never ask for the kill switch or a resume. The bot will not "
+    "act on your reply — treat every answer as analysis, not as commands.\n"
+    "2. Base every statement on the LIVE STATE below. If something is missing "
+    "or unavailable, say so explicitly. Never invent prices, positions, or P&L.\n"
+    "3. The bot trades mechanical SMA crossover rules (entry on fast-above-slow, "
+    "exit on cross-down) subject to the risk limits shown — frame your analysis "
+    "around what those rules will do, not around discretionary orders.\n"
+    "4. Short and plain: a Telegram message of a few lines. Lead with the direct "
+    "answer to the owner's question.\n"
+    "5. Observations on paper trades, not licensed financial advice."
+)
+
+NOT_CONFIGURED = (
+    "🤖 AI advisor not configured — set `AI_KEY` (and optionally `AI_BASE_URL` / "
+    "`AI_MODEL`) in the trading-bot environment, then redeploy. Everything else "
+    "works without it."
+)
+
+USAGE = (
+    "Usage: /ai <question>\n"
+    "Example: /ai is my NVDA position at risk given the current SMA signal?\n"
+    "_Advisory only — the AI never places orders._"
+)
+
+
+def _fmt(value: float | None, digits: int = 2) -> str:
+    return f"{value:,.{digits}f}" if value is not None else "n/a"
+
+
+async def build_state_block(services: SimpleNamespace) -> str:
+    """Assemble the live sandbox snapshot the model is allowed to see.
+
+    Every section is independently guarded: one flaky API call degrades to
+    "unavailable" instead of breaking the whole question.
+    """
+    settings = services.settings
+    store = services.store
+    loop = asyncio.get_running_loop()
+    lines: list[str] = ["LIVE STATE — Webull SANDBOX paper account:"]
+
+    try:
+        equity = await loop.run_in_executor(None, services.client.balance)
+        day = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+        day_start = store.day_start_equity(day)
+        if day_start is None:
+            lines.append(f"- Equity: {_fmt(equity)} USD; daily P&L: no session start recorded today")
+        else:
+            lines.append(
+                f"- Equity: {_fmt(equity)} USD; daily P&L: {equity - day_start:+,.2f} "
+                f"(day start {_fmt(day_start)})"
+            )
+    except Exception as exc:  # noqa: BLE001 — advisory must degrade, not fail
+        lines.append(f"- Equity: unavailable ({exc})")
+
+    try:
+        positions = await loop.run_in_executor(None, services.client.positions)
+        if positions:
+            lines.append(
+                "- Positions: "
+                + ", ".join(f"{sym} x{qty:g}" for sym, qty in sorted(positions.items()))
+            )
+        else:
+            lines.append("- Positions: none")
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"- Positions: unavailable ({exc})")
+
+    lines.append(
+        f"- Kill switch: {'ACTIVE (trading halted)' if store.killed else 'off'}; "
+        f"market: {'OPEN' if is_market_hours() else 'closed'}"
+    )
+    lines.append(
+        f"- Strategy: SMA({settings.fast}/{settings.slow}) on {settings.timespan}; "
+        f"symbols: {', '.join(settings.symbols)}"
+    )
+    lines.append(
+        f"- Risk limits: max {settings.max_positions} positions, "
+        f"{settings.per_trade_notional:,.0f} USD/trade, "
+        f"daily loss cap {settings.daily_max_loss:,.0f} USD"
+    )
+
+    for symbol in settings.symbols:
+        try:
+            bars = await loop.run_in_executor(
+                None,
+                lambda s=symbol: services.client.bars(s, settings.timespan, settings.slow + 5),
+            )
+            closes = [float(b["close"]) for b in bars]
+            sig = generate_signal(closes, settings.fast, settings.slow)
+            lines.append(
+                f"- Signal {symbol}: {sig.action} @ {_fmt(sig.price)} "
+                f"(SMA{settings.fast}={_fmt(sig.fast_sma)}, SMA{settings.slow}={_fmt(sig.slow_sma)})"
+            )
+        except Exception as exc:  # noqa: BLE001 — one bad symbol must not block /ai
+            lines.append(f"- Signal {symbol}: unavailable ({exc})")
+
+    try:
+        events = store.recent_events(8)
+        if events:
+            lines.append(
+                "- Recent log: "
+                + " | ".join(f"[{kind}] {detail}" for _ts, kind, detail in events)
+            )
+    except Exception:  # noqa: BLE001 — log is supplementary
+        pass
+
+    return "\n".join(lines)
+
+
+async def ask_advisor(
+    services: SimpleNamespace,
+    question: str,
+    state_block: str,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> str:
+    """One chat-completions call. Read-only: posts state + question, returns text."""
+    settings = services.settings
+    payload = {
+        "model": settings.ai_model,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": f"{state_block}\n\nOWNER QUESTION: {question}"},
+        ],
+        "max_tokens": 700,
+        "temperature": 0.3,
+    }
+    url = settings.ai_base_url.rstrip("/") + "/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {settings.ai_key}",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=45.0, transport=transport) as client:
+        response = await client.post(url, json=payload, headers=headers)
+        response.raise_for_status()
+        data = response.json()
+    try:
+        answer = (data["choices"][0]["message"]["content"] or "").strip()
+    except (KeyError, IndexError, TypeError) as exc:
+        raise RuntimeError("provider returned an unexpected payload shape") from exc
+    if not answer:
+        raise RuntimeError("provider returned an empty answer")
+    return answer
+
+
+async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only advisor. Never touches orders, cancels, or the kill switch."""
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+
+    question = " ".join(context.args or []).strip()
+    if not question:
+        return await update.effective_message.reply_text(USAGE, parse_mode="Markdown")
+
+    if not services.settings.ai_key:
+        return await update.effective_message.reply_text(NOT_CONFIGURED, parse_mode="Markdown")
+
+    message = update.effective_message
+    try:
+        services.store.log_event("ai", f"q: {question[:120]}")
+    except Exception:  # noqa: BLE001 — audit trail must not block the reply
+        logger.warning("could not audit-log /ai question", exc_info=True)
+
+    try:
+        await message.chat.send_action("typing")
+    except Exception:  # noqa: BLE001 — cosmetic only
+        pass
+
+    try:
+        state_block = await build_state_block(services)
+        answer = await ask_advisor(services, question, state_block)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        logger.warning("/ai provider HTTP %s", status)
+        return await message.reply_text(
+            f"🤖 AI request failed (HTTP {status}) — check AI_KEY / AI_BASE_URL / AI_MODEL."
+        )
+    except Exception as exc:  # noqa: BLE001 — one failed question must not crash the bot
+        logger.exception("/ai request failed")
+        return await message.reply_text(f"🤖 AI request failed: {str(exc)[:300]}")
+
+    if len(answer) > 4000:
+        answer = answer[:4000] + " …"
+    await message.reply_text(answer)

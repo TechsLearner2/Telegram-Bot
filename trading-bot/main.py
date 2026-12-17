@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dotenv import load_dotenv  # noqa: E402
 
-from tradebot import handlers  # noqa: E402
+from tradebot import ai, handlers  # noqa: E402
 from tradebot.config import load_settings  # noqa: E402
 from tradebot.executor import TradingExecutor  # noqa: E402
 from tradebot.health import start_health_server  # noqa: E402
@@ -80,6 +80,7 @@ def main() -> int:
         ("kill", handlers.cmd_kill),
         ("resume", handlers.cmd_resume),
         ("backtest", handlers.cmd_backtest),
+        ("ai", ai.cmd_ai),
     ):
         application.add_handler(CommandHandler(name, fn))
 

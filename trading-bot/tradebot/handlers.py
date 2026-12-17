@@ -23,6 +23,7 @@ HELP_TEXT = (
     "/positions — open sandbox positions\n"
     "/log [n] — last n state changes (default 10)\n"
     "/backtest AAPL [fast] [slow] — SMA cross backtest with fees\n"
+    "/ai <question> — ask the AI advisor about live sandbox state (advisory only)\n"
     "/kill — halt trading + cancel open orders\n"
     "/resume — clear the kill switch\n"
     "/help — this message\n"
