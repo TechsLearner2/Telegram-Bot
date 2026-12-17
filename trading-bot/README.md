@@ -68,10 +68,29 @@ SQLite (events, orders, kill flag, day-start equity)
 | `/positions` | Open sandbox positions |
 | `/log [n]` | Last *n* state changes (default 10) |
 | `/backtest AAPL [fast] [low]` | SMA cross backtest with fees/slippage |
+| `/ai <question>` | AI advisor over **live sandbox state** — advisory only, never executes |
 | `/kill` | Halt trading **and cancel open orders** |
 | `/resume` | Clear the kill switch |
 
 Only `TRADE_OWNER_ID` is obeyed; everyone else gets "Not authorized."
+
+### `/ai` advisor (optional)
+
+`/ai <question>` sends your question **plus a live snapshot** — equity, daily
+P&L, positions, current SMA signals per symbol, kill-switch state and the
+recent event log — to an OpenRouter-compatible model and relays the answer.
+Configure it with three env vars (see `.env.example`):
+
+| Var | Default | Purpose |
+|---|---|---|
+| `AI_KEY` | *(empty = disabled)* | API key; without it `/ai` replies "not configured" and boot is unaffected |
+| `AI_BASE_URL` | `https://openrouter.ai/api/v1` | any OpenRouter-compatible endpoint |
+| `AI_MODEL` | `openrouter/free` | model id at that endpoint |
+
+**Advisory only, by construction:** the advisor module has no import of — and
+no reference to — order placement, cancellation, or the kill switch. It reads
+state and returns text; execution stays exclusively with the strategy loop and
+the explicit `/kill` / `/resume` commands.
 
 ## Known limitations (v1, by design)
 

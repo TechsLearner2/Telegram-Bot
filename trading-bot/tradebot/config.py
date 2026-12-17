@@ -84,6 +84,11 @@ class Settings:
     initial_equity: float = 10_000.0
     db_path: str = "data/tradebot.db"
     port: int = 8080
+    # Optional /ai advisor (OpenRouter-compatible). Empty ai_key = /ai replies
+    # "not configured"; boot is unaffected either way.
+    ai_key: str = ""
+    ai_base_url: str = "https://openrouter.ai/api/v1"
+    ai_model: str = "openrouter/free"
 
 
 def load_settings(environ: dict[str, str] | None = None) -> Settings:
@@ -153,4 +158,7 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
         initial_equity=_env_float(env, "BACKTEST_INITIAL_EQUITY", 10_000.0),
         db_path=_env(env, "DB_PATH", "data/tradebot.db"),
         port=max(1, _env_int(env, "PORT", 8080)),
+        ai_key=_env(env, "AI_KEY"),
+        ai_base_url=_env(env, "AI_BASE_URL", "https://openrouter.ai/api/v1"),
+        ai_model=_env(env, "AI_MODEL", "openrouter/free"),
     )
