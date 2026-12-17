@@ -35,7 +35,7 @@ def _clean_engine():
 
 
 def _tool(browser_enabled: bool = True) -> Toolbox:
-    return Toolbox(Settings(openai_api_key="sk-or-test", browser_enabled=browser_enabled))
+    return Toolbox(Settings(browser_enabled=browser_enabled))
 
 
 # ── Schema registration ─────────────────────────────────────────────
@@ -171,7 +171,7 @@ async def test_browser_look_sends_screenshot_and_returns_vision(monkeypatch, tmp
     monkeypatch.setattr(browser, "screenshot", _async_png)
     set_services(
         Services(
-            settings=Settings(openai_api_key="sk-or-test"),
+            settings=Settings(),
             db=Database(tmp_path / "bot.db"),
             ai=SimpleNamespace(chat=AsyncMock(return_value="A neon snake game, score 42.")),
         )
@@ -196,7 +196,7 @@ async def test_browser_look_share_false_stays_silent(monkeypatch, tmp_path) -> N
     monkeypatch.setattr(browser, "screenshot", _async_png)
     set_services(
         Services(
-            settings=Settings(openai_api_key="sk-or-test"),
+            settings=Settings(),
             db=Database(tmp_path / "bot.db"),
             ai=SimpleNamespace(chat=AsyncMock(return_value="A login form.")),
         )

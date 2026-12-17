@@ -140,25 +140,14 @@ class Settings:
     max_passcode_attempts: int = max(1, _get_int("MAX_PASSCODE_ATTEMPTS", 5))
     passcode_lockout_seconds: int = max(30, _get_int("PASSCODE_LOCKOUT_SECONDS", 900))
 
-    openai_api_key: str = os.getenv("OPENAI_API_KEY", "").strip()
-    openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1").strip() or None
-    chat_model: str = os.getenv("AI_CHAT_MODEL", "openrouter/free").strip()
-    image_model: str = os.getenv("AI_IMAGE_MODEL", "flux").strip()
+    # AI brain removed (2026-12): OPENAI_API_KEY / OPENAI_BASE_URL / AI_*_MODEL
+    # settings are gone on purpose. The bot is commands-only now; video_model and
+    # the free-engine keys below remain for the (currently unreachable) media engine.
     video_model: str = os.getenv("AI_VIDEO_MODEL", "ltx-2").strip()
-    transcribe_model: str = os.getenv("TRANSCRIBE_MODEL", "whisper-large-v3").strip()
 
-    # Optional neural video / media / speech keys (falls back to built-in free engines when empty)
+    # Optional neural video / media keys (kept for the standalone media engine)
     pollinations_api_key: str = os.getenv("POLLINATIONS_API_KEY", "").strip()
     hf_token: str = os.getenv("HF_TOKEN", "").strip()
-    groq_api_key: str = os.getenv("GROQ_API_KEY", "").strip()
-
-    # Per-service overrides — lets you run the CHAT model on a self-hosted,
-    # policy-free endpoint (e.g. Ollama/vLLM) while images/voice stay on OpenAI,
-    # or point everything at local servers. Fall back to the main values.
-    image_base_url: str = os.getenv("IMAGE_BASE_URL", "").strip() or None
-    transcribe_base_url: str = os.getenv("TRANSCRIBE_BASE_URL", "").strip() or None
-    image_api_key: str = os.getenv("IMAGE_API_KEY", "").strip()
-    transcribe_api_key: str = os.getenv("TRANSCRIBE_API_KEY", "").strip()
 
     bot_name: str = os.getenv("BOT_NAME", "J.A.R.V.I.S.").strip() or "J.A.R.V.I.S."
     user_title: str = _resolve_user_title()
@@ -219,8 +208,7 @@ class Settings:
             problems.append("TELEGRAM_BOT_TOKEN is missing — create a bot with @BotFather.")
         elif ":" not in self.telegram_token:
             problems.append("TELEGRAM_BOT_TOKEN does not look like a bot token (expected '123:ABC...').")
-        if not self.openai_api_key:
-            problems.append("OPENAI_API_KEY is missing — get one at platform.openai.com/api-keys.")
+        # OPENAI_API_KEY is intentionally NOT required anymore: the AI brain was removed.
         return problems
 
 

@@ -44,14 +44,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "🛰 Systems online.\n\n"
         f"Good day, {title}. *{services.settings.bot_name}* at your service — "
         "at least, a considerably more compact edition of it.\n\n"
-        "I can assist with the following:\n\n"
-        "💬 *Conversation & Web* — ask anything; live web search & Python execution built in.\n"
-        "📊 *Data & ML* — Python sandbox with NumPy, SciPy, pandas, scikit-learn, joblib & matplotlib.\n"
-        "🎬 *Video Studio* — `/video <prompt>` to render MP4 clips, reply `/video` to animate any photo, or send me a video to analyze.\n"
-        "🖼 *Vision & Art* — send a photo of questions/notes/code to solve, or `/image <prompt>` to paint.\n"
-        "📄 *Any File* — drop PDFs, Word, Excel, PowerPoint, ZIPs, CSV, HTML, or code files.\n"
-        "🎤 *Voice* — send a voice note or tap *🔊 Speak* for spoken replies.\n"
-        "📤 *Create & Send* — ask me to generate `.mp4`, `.pdf`, `.docx`, `.xlsx`, charts, or code files!\n\n"
+        "⚠️ My AI brain has been removed: chat, vision, images, video, voice and "
+        "the lab now reply with a notice instead of thinking.\n\n"
+        "Still at your service:\n\n"
+        "📄 *Files* — drop PDFs, Word, Excel, PowerPoint, ZIP, CSV, HTML, or code files.\n"
+        "🐍 *Python sandbox* — NumPy, SciPy, pandas, scikit-learn, joblib & matplotlib.\n"
+        "🔐 *Security* — passcode lock, bans, breaches, stats & broadcast (owner/admin).\n\n"
         "How may I be of service?",
     )
     message = update.effective_message
@@ -71,28 +69,25 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 HELP_TEXT = (
     "*System capabilities*\n"
-    "• *Video generation* — `/video <prompt>` (or ask in chat) to generate a 720p MP4 clip; reply `/video` to a photo to animate it!\n"
-    "• *Watch videos* — send any video clip or video note and ask questions about it\n"
-    "• *Read any file* — drop `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.zip`, `.csv`, `.html`, `.ipynb`, `.db`, or any code/text file\n"
-    "• *Snap & solve* — send a *photo* (with or without a caption) and I'll read & solve it\n"
-    "• *Create & send files* — ask for a `.pdf`, `.docx`, `.xlsx`, Python plot/chart, or code file\n"
-    "• *Live web & Python* — built-in web search, webpage/PDF link reader, and Python sandbox\n"
-    "• *Ethical hacking lab* — `/lab` opens my private, MFA-gated lab (sandboxed Python, live research & browser eyes)\n"
-    "• *Machine learning* — NumPy, SciPy, pandas, scikit-learn, joblib & matplotlib in the isolated Python sandbox\n"
-    "• *Voice notes* — send audio/voice notes for transcription & reply; neural text-to-speech is available on demand\n\n"
+    "• *Files* — drop `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.zip`, `.csv`, `.html`, `.ipynb`, `.db`, "
+    "or any code/text file; `/files` lists your workspace\n"
+    "• *Python sandbox* — NumPy, SciPy, pandas, scikit-learn, joblib & matplotlib\n"
+    "• *Security* — passcode lock, allow/revoke, ban/unban, breaches, stats (owner/admin)\n"
+    "• *Diagnostics* — `/status`, `/diag`, `/broadcast` (owner/admin)\n\n"
+    "⚠️ *AI removed* — free chat, vision, image/video generation, voice replies and the "
+    "`/lab` ethical-hacking lab depended on the AI brain and now answer with this notice.\n\n"
     "*Commands*\n"
     "/start — boot sequence\n"
     "/help — this briefing\n"
-    "/video _prompt_ — generate an MP4 video (or reply to a photo)\n"
-    "/image _prompt_ — generate AI imagery\n"
     "/files — list uploaded & workspace files\n"
-    "/newchat — fresh session, memory purged\n"
+    "/clear — fresh session, memory purged (/newchat, /reset)\n"
     "/voice — toggle spoken replies\n"
     "/status — system diagnostics\n"
     "/memory — what I remember about you\n"
+    "/forget — wipe the long-term summary\n"
     "/lockstatus — security & passcode status\n"
-    "/lab — private ethical hacking lab (owner only; /lab status for details)\n"
-    "/id — your Telegram user ID"
+    "/id — your Telegram user ID\n"
+    "/lab — removed with the AI (/lab status still reports sandbox policy)"
 )
 
 
@@ -168,23 +163,13 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     hours, rem = divmod(uptime, 3600)
     minutes, seconds = divmod(rem, 60)
     up = f"{hours}h {minutes:02d}m" if hours else f"{minutes}m {seconds:02d}s"
-    from .speech import auto_voice_enabled
-
-    user = update.effective_user
-    voice = "engaged" if user and auto_voice_enabled(user.id) else "on request"
 
     await reply(
         update,
         context,
         "⚡ *Status report*\n"
         f"🔷 Arc reactor: *stable* — uptime {up}\n"
-        f"🧠 Core intelligence: `{settings.chat_model}`\n"
-        f"🎬 Video engine: `{settings.video_model}` + FLUX/H.264\n"
-        f"🖼 Imagery module: `{settings.image_model}`\n"
-        f"🎤 Auditory processor: `Whisper / {settings.transcribe_model}`\n"
-        f"🔊 Speech synthesis: `{settings.tts_model} · {settings.tts_voice}` ({'enabled' if settings.tts_enabled else 'disabled'}, {voice})\n"
-        "📊 Data science: `NumPy · SciPy · pandas · scikit-learn · joblib · matplotlib`\n"
-        f"🛰 Uplink: `{settings.openai_base_url or 'https://openrouter.ai/api/v1'}`\n"
+        "🧠 AI brain: *removed* — commands only\n"
         f"🐍 Runtime: Python {platform.python_version()} · v{__version__}\n\n"
         f"All systems nominal, {settings.user_title}.",
     )
