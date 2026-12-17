@@ -215,3 +215,16 @@ def test_errors_raise_paper_trading_error():
     client = WebullPaperClient(_settings(), sdk=sdk)
     with pytest.raises(PaperTradingError, match="get_account_list"):
         client.resolve_account()
+
+
+def test_sdk_connect_failure_becomes_paper_trading_error(monkeypatch):
+    """TradeClient init hits the network (token check) — unreachable hosts or
+    bad credentials must surface as PaperTradingError, not a raw traceback."""
+    import webull.trade.trade_client as trade_mod
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("TLS/SSL connection has been closed")
+
+    monkeypatch.setattr(trade_mod, "TradeClient", boom)
+    with pytest.raises(PaperTradingError, match="cannot initialize sandbox SDK"):
+        WebullPaperClient(_settings())

@@ -137,10 +137,19 @@ class WebullPaperClient:
                 "(pip install webull-openapi-python-sdk)"
             ) from exc
 
-        host = SANDBOX_HOSTS[settings.region]
-        api = ApiClient(settings.webull_app_key, settings.webull_app_secret, settings.region)
-        api.add_endpoint(settings.region, host)
-        return {"api": api, "trade": TradeClient(api), "data": DataClient(api)}
+        try:
+            host = SANDBOX_HOSTS[settings.region]
+            api = ApiClient(settings.webull_app_key, settings.webull_app_secret, settings.region)
+            api.add_endpoint(settings.region, host)
+            # TradeClient's initializer performs a token check against the
+            # sandbox host — network failures surface here as SDK exceptions.
+            return {"api": api, "trade": TradeClient(api), "data": DataClient(api)}
+        except PaperTradingError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — normalize SDK/network errors
+            raise PaperTradingError(
+                f"cannot initialize sandbox SDK (host={settings.sandbox_host}): {exc}"
+            ) from exc
 
     # ── account ───────────────────────────────────────────
     def resolve_account(self) -> str:
