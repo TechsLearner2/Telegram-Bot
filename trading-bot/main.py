@@ -1,0 +1,113 @@
+"""Entrypoint: health server + Telegram bot + executor loop."""
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+# Allow `python main.py` from the trading-bot directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from dotenv import load_dotenv  # noqa: E402
+
+from tradebot import handlers  # noqa: E402
+from tradebot.config import load_settings  # noqa: E402
+from tradebot.executor import TradingExecutor  # noqa: E402
+from tradebot.health import start_health_server  # noqa: E402
+from tradebot.store import Store  # noqa: E402
+from tradebot.webull_paper import PaperTradingError, WebullPaperClient  # noqa: E402
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(name)s %(levelname)s %(message)s",
+)
+log = logging.getLogger("tradebot")
+
+
+def main() -> int:
+    load_dotenv()
+    try:
+        settings = load_settings()
+    except ValueError as exc:
+        log.error("configuration error: %s", exc)
+        return 1
+
+    # Keep SDK artifacts (2FA token cache, SDK logs) inside the git-ignored data dir.
+    data_dir = Path(settings.db_path).resolve().parent
+    data_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("WEBULL_OPENAPI_TOKEN_DIR", str(data_dir / "tokens"))
+
+    try:
+        client = WebullPaperClient(settings)
+    except PaperTradingError as exc:
+        log.error("cannot create sandbox client: %s", exc)
+        return 1
+
+    store = Store(settings.db_path)
+    executor = TradingExecutor(settings, client, store)
+    store.log_event("boot", f"sandbox region={settings.region} host={settings.sandbox_host}")
+
+    start_health_server(
+        settings.port,
+        status_fn=lambda: (
+            f"mode=SANDBOX region={settings.region} "
+            f"killed={'1' if store.killed else '0'}"
+        ),
+    )
+
+    from telegram.ext import ApplicationBuilder, CommandHandler
+
+    application = (
+        ApplicationBuilder()
+        .token(settings.telegram_token)
+        .post_init(_make_post_init(executor))
+        .post_shutdown(_make_post_shutdown(store))
+        .build()
+    )
+    application.bot_data["services"] = SimpleNamespace(
+        settings=settings, client=client, store=store, executor=executor
+    )
+    for name, fn in (
+        ("start", handlers.cmd_start),
+        ("help", handlers.cmd_help),
+        ("status", handlers.cmd_status),
+        ("positions", handlers.cmd_positions),
+        ("log", handlers.cmd_log),
+        ("kill", handlers.cmd_kill),
+        ("resume", handlers.cmd_resume),
+        ("backtest", handlers.cmd_backtest),
+    ):
+        application.add_handler(CommandHandler(name, fn))
+
+    log.info(
+        "starting paper-trading bot (SANDBOX %s → %s, symbols=%s)",
+        settings.region,
+        settings.sandbox_host,
+        ",".join(settings.symbols),
+    )
+    application.run_polling(allowed_updates=["message"])
+    return 0
+
+
+def _make_post_init(executor: TradingExecutor):
+    async def post_init(application) -> None:
+        application.create_task(executor.run())
+
+    return post_init
+
+
+def _make_post_shutdown(store: Store):
+    async def post_shutdown(application) -> None:
+        executor = application.bot_data.get("services")
+        if executor is not None and getattr(executor, "executor", None):
+            executor.executor.stop()
+        store.log_event("shutdown", "bot shutting down")
+        store.close()
+
+    return post_shutdown
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

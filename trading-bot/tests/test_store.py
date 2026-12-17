@@ -1,0 +1,51 @@
+import pytest
+
+from tradebot.store import Store
+
+
+def test_kill_switch_roundtrip():
+    store = Store(":memory:")
+    assert not store.killed
+    store.set_kill(True)
+    assert store.killed
+    store.set_kill(False)
+    assert not store.killed
+    store.close()
+
+
+def test_day_start_equity_roundtrip():
+    store = Store(":memory:")
+    assert store.day_start_equity("2026-12-15") is None
+    store.set_day_start_equity("2026-12-15", 12345.6789)
+    assert store.day_start_equity("2026-12-15") == pytest.approx(12345.6789, abs=1e-3)
+    assert store.day_start_equity("2026-12-16") is None
+    store.close()
+
+
+def test_events_logged_and_limited():
+    store = Store(":memory:")
+    for i in range(5):
+        store.log_event("kind", f"detail-{i}")
+    events = store.recent_events(3)
+    assert len(events) == 3
+    assert events[-1][2] == "detail-4"      # newest last
+    assert events[0][2] == "detail-2"
+    store.close()
+
+
+def test_order_log_roundtrip():
+    store = Store(":memory:")
+    store.log_order("cid", "AAPL", "BUY", 10, 99.5, "submitted", "ok")
+    row = store._conn.execute("SELECT * FROM orders").fetchone()
+    assert row["symbol"] == "AAPL" and row["status"] == "submitted"
+    store.close()
+
+
+def test_state_overwrite():
+    store = Store(":memory:")
+    store.set_state("k", "1")
+    store.set_state("k", "2")
+    assert store.get_state("k") == "2"
+    store.clear_state("k")
+    assert store.get_state("k") is None
+    store.close()
