@@ -46,6 +46,7 @@ def main() -> int:
         return 1
 
     store = Store(settings.db_path)
+    store.ensure_boot_halted()
     executor = TradingExecutor(settings, client, store)
     store.log_event("boot", f"sandbox region={settings.region} host={settings.sandbox_host}")
 
@@ -62,7 +63,7 @@ def main() -> int:
     application = (
         ApplicationBuilder()
         .token(settings.telegram_token)
-        .post_init(_make_post_init(executor))
+        .post_init(_make_post_init(executor, settings, store))
         .post_shutdown(_make_post_shutdown(store))
         .build()
     )
@@ -91,9 +92,21 @@ def main() -> int:
     return 0
 
 
-def _make_post_init(executor: TradingExecutor):
+def _make_post_init(executor: TradingExecutor, settings, store: Store):
     async def post_init(application) -> None:
         application.create_task(executor.run())
+        if store.killed:
+            state = "Trading is HALTED — send /resume to arm."
+        else:
+            state = "Trading is ARMED — signals evaluate during market hours."
+        try:
+            await application.bot.send_message(
+                chat_id=settings.owner_id,
+                text=f"🤖 Trading bot online (SANDBOX {settings.region}). {state} "
+                "Use /status for details.",
+            )
+        except Exception:  # noqa: BLE001 — owner may not have opened the bot yet
+            log.info("boot notice not delivered (owner has not started the bot yet)")
 
     return post_init
 

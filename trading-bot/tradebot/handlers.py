@@ -86,7 +86,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         "📈 *Paper trading status*\n"
         f"Mode: SANDBOX ({settings.region} · {settings.sandbox_host})\n"
         f"Market: {'OPEN' if is_market_hours() else 'closed'}\n"
-        f"Kill switch: {'ACTIVE 🔴' if killed else 'off 🟢'}\n"
+        f"Kill switch: {'ACTIVE 🔴 (send /resume to arm)' if killed else 'off 🟢'}\n"
         f"Strategy: SMA({settings.fast}/{settings.slow}) on {settings.timespan}\n"
         f"Symbols: {', '.join(settings.symbols)}\n"
         f"Risk: max {settings.max_positions} positions · "

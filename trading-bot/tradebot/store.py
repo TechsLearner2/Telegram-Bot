@@ -105,6 +105,24 @@ class Store:
     def killed(self) -> bool:
         return self.get_state("kill") == "1"
 
+    def ensure_boot_halted(self) -> bool:
+        """First boot on a fresh database starts HALTED.
+
+        Render's free tier has an ephemeral disk: every restart loses the
+        kill flag, and a trading bot must never silently re-arm itself.
+        Returns True if this call halted a fresh state. On a persistent
+        disk the user's explicit /resume (kill="0") survives restarts and
+        the bot stays armed — only fresh state boots halted.
+        """
+        if self.get_state("initialized") is not None:
+            return False
+        self.set_state("initialized", "1")
+        if self.get_state("kill") is None:
+            self.set_kill(True)
+            self.log_event("boot_halted", "fresh state — trading halted until /resume")
+            return True
+        return False
+
     def set_kill(self, active: bool) -> None:
         if active:
             self.set_state("kill", "1")

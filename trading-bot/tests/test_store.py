@@ -41,6 +41,29 @@ def test_order_log_roundtrip():
     store.close()
 
 
+def test_boot_halt_on_fresh_store():
+    store = Store(":memory:")
+    assert not store.killed                    # raw flag unset before boot policy
+    assert store.ensure_boot_halted() is True  # fresh state → halted
+    assert store.killed
+    assert any(kind == "boot_halted" for _, kind, _ in store.recent_events(10))
+    store.close()
+
+
+def test_boot_halt_respects_explicit_resume_across_restarts():
+    store = Store(":memory:")
+    store.ensure_boot_halted()
+    store.set_kill(False)              # owner sent /resume
+    assert store.ensure_boot_halted() is False   # restart with same DB
+    assert not store.killed            # explicit arm survives restarts
+    assert sum(1 for _, k, _ in store.recent_events(10) if k == "boot_halted") == 1
+
+    store.set_kill(True)               # owner /kill again
+    assert store.ensure_boot_halted() is False
+    assert store.killed                # stays halted
+    store.close()
+
+
 def test_state_overwrite():
     store = Store(":memory:")
     store.set_state("k", "1")
