@@ -83,6 +83,29 @@ Only `TRADE_OWNER_ID` is obeyed; everyone else gets "Not authorized."
 * Rate limits: sandbox allows ~30 requests/min — the default 3-symbol /
   60 s poll uses well under that.
 
+## Staying alive 24/7 on Render (free tier)
+
+Free Render instances sleep after ~15 min without HTTP traffic. Two pieces
+keep this bot up:
+
+1. **Keep-alive cron** — the repo's `Keep Render awake` workflow pings
+   `/health` every 10 minutes. After deploying, add a repo variable
+   **`TRADING_KEEP_ALIVE_URL`** (GitHub → Settings → Secrets and variables →
+   Actions → Variables) with your service URL, e.g.
+   `https://trading-bot-xxxx.onrender.com/health`. Until it's set the
+   trading-bot ping is skipped and the workflow stays green.
+2. **`/health` endpoint** — served by the bot itself (port `PORT`).
+
+### Boot safety (ephemeral disk)
+
+Render's free disk **resets on every restart**, which would silently clear
+the kill switch. So the bot **boots HALTED**: a fresh database always starts
+with the kill switch on, and you get a Telegram boot notice
+(`Trading is HALTED — send /resume to arm`). Only an explicit `/resume`
+arms trading; on a persistent disk that arm survives restarts. The
+daily-loss baseline re-derives after a restart, from the equity at the
+first cycle after you re-arm.
+
 ## Tests
 
 ```bash
