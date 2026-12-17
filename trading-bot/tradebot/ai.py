@@ -30,6 +30,10 @@ from .strategy import generate_signal
 
 logger = logging.getLogger("tradebot.ai")
 
+# Hard bound on state gathering: a hung sandbox API call must degrade to a
+# visible timeout reply, never to silence.
+STATE_TIMEOUT_SECONDS = 35.0
+
 SYSTEM_PROMPT = (
     "You are the trading advisor inside a Webull SANDBOX paper-trading bot "
     "(play money, simulated fills, delayed data).\n"
@@ -204,8 +208,16 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         pass
 
     try:
-        state_block = await build_state_block(services)
+        state_block = await asyncio.wait_for(
+            build_state_block(services), timeout=STATE_TIMEOUT_SECONDS
+        )
         answer = await ask_advisor(services, question, state_block)
+    except (asyncio.TimeoutError, TimeoutError):
+        logger.warning("/ai state gathering timed out after %.0fs", STATE_TIMEOUT_SECONDS)
+        return await message.reply_text(
+            "🤖 AI request timed out while gathering live state — the sandbox API "
+            "may be slow; try again in a moment."
+        )
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         logger.warning("/ai provider HTTP %s", status)
