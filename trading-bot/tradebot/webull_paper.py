@@ -1,0 +1,239 @@
+"""Sandbox-only Webull client.
+
+Hard guarantees:
+  * The API host comes exclusively from config.SANDBOX_HOSTS — a fixed
+    sandbox/UAT map. No environment variable can supply a host, so this
+    client physically cannot reach production endpoints.
+  * The official SDK (`webull-openapi-python-sdk`) is imported lazily and
+    only when no fake SDK is injected, so unit tests run without it.
+  * Every call is synchronous; the executor wraps calls in asyncio.to_thread.
+"""
+from __future__ import annotations
+
+import logging
+import uuid
+from typing import Any
+
+from .config import SANDBOX_HOSTS, Settings
+
+logger = logging.getLogger("tradebot.webull")
+
+ORDER_MARKET = "US"
+ORDER_INSTRUMENT_TYPE = "EQUITY"
+ORDER_SESSION = "CORE"          # regular trading hours only
+ORDER_TIF = "DAY"
+ORDER_ENTRUST_TYPE = "QTY"
+
+
+class PaperTradingError(RuntimeError):
+    """Raised when the sandbox API rejects a call or returns an unexpected shape."""
+
+
+def build_order(
+    symbol: str,
+    side: str,
+    quantity: int,
+    limit_price: float,
+    client_order_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """One simple equity order in the shape the V3 place/preview API expects."""
+    if side not in ("BUY", "SELL"):
+        raise ValueError(f"unsupported side {side!r}")
+    if quantity < 1:
+        raise ValueError("quantity must be >= 1")
+    if limit_price <= 0:
+        raise ValueError("limit_price must be > 0")
+    return [
+        {
+            "client_order_id": client_order_id or uuid.uuid4().hex,
+            "symbol": symbol.upper(),
+            "instrument_type": ORDER_INSTRUMENT_TYPE,
+            "market": ORDER_MARKET,
+            "order_type": "LIMIT",
+            "limit_price": f"{limit_price:.4f}",
+            "quantity": str(int(quantity)),
+            "support_trading_session": ORDER_SESSION,
+            "side": side,
+            "time_in_force": ORDER_TIF,
+            "entrust_type": ORDER_ENTRUST_TYPE,
+        }
+    ]
+
+
+def parse_bars(payload: Any) -> list[dict[str, float | str | None]]:
+    """Normalize the bars response envelope into a flat list of OHLCV dicts.
+
+    Handles: {"result": [...]} wrappers, grouped batch responses
+    [{"symbol": ..., "result": [...]}], and bare lists. Bad rows are skipped.
+    """
+    data = payload
+    if isinstance(data, dict):
+        data = data.get("result", data)
+    if isinstance(data, list) and data and isinstance(data[0], dict) and "result" in data[0]:
+        data = data[0]["result"]
+    if not isinstance(data, list):
+        return []
+
+    bars: list[dict[str, float | str | None]] = []
+    for raw in data:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            bars.append(
+                {
+                    "time": raw.get("time"),
+                    "open": float(raw["open"]),
+                    "high": float(raw["high"]),
+                    "low": float(raw["low"]),
+                    "close": float(raw["close"]),
+                    "volume": float(raw.get("volume") or 0),
+                }
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    return bars
+
+
+def _json_body(res: Any) -> Any:
+    try:
+        return res.json()
+    except Exception:  # noqa: BLE001 — body is diagnostic only
+        return None
+
+
+def _require_ok(res: Any, what: str) -> Any:
+    status = getattr(res, "status_code", None)
+    if status != 200:
+        raise PaperTradingError(
+            f"{what} failed with HTTP {status}: {_json_body(res)!r}"
+        )
+    return _json_body(res)
+
+
+class WebullPaperClient:
+    """Thin wrapper over the official SDK, injectable for tests."""
+
+    def __init__(self, settings: Settings, sdk: dict[str, Any] | None = None) -> None:
+        if settings.environment != "sandbox":
+            raise PaperTradingError("client refuses non-sandbox configuration")
+        host = SANDBOX_HOSTS.get(settings.region)
+        if not host or host != settings.sandbox_host:
+            raise PaperTradingError("sandbox host mismatch — refusing to connect")
+        if "sandbox" not in host and "uat" not in host:
+            raise PaperTradingError(f"refusing non-sandbox host {host!r}")
+        self.settings = settings
+        self._sdk = sdk if sdk is not None else self._connect(settings)
+        self._account_id: str | None = None
+
+    @staticmethod
+    def _connect(settings: Settings) -> dict[str, Any]:
+        try:
+            from webull.core.client import ApiClient
+            from webull.data.data_client import DataClient
+            from webull.trade.trade_client import TradeClient
+        except ImportError as exc:  # pragma: no cover - env problem, not logic
+            raise PaperTradingError(
+                "webull-openapi-python-sdk is not installed "
+                "(pip install webull-openapi-python-sdk)"
+            ) from exc
+
+        host = SANDBOX_HOSTS[settings.region]
+        api = ApiClient(settings.webull_app_key, settings.webull_app_secret, settings.region)
+        api.add_endpoint(settings.region, host)
+        return {"api": api, "trade": TradeClient(api), "data": DataClient(api)}
+
+    # ── account ───────────────────────────────────────────
+    def resolve_account(self) -> str:
+        if self._account_id:
+            return self._account_id
+        res = self._sdk["trade"].account_v2.get_account_list()
+        body = _require_ok(res, "get_account_list")
+        accounts = body if isinstance(body, list) else (body or {}).get("data") or []
+        if not accounts:
+            raise PaperTradingError("no sandbox accounts returned — apply for paperTrade keys first")
+        first = accounts[0]
+        account_id = first.get("accountId") or first.get("account_id") or first.get("id")
+        if not account_id:
+            raise PaperTradingError(f"cannot find account id in {first!r}")
+        self._account_id = str(account_id)
+        return self._account_id
+
+    def balance(self) -> float:
+        """Total equity (cash + positions) of the sandbox account."""
+        account_id = self.resolve_account()
+        res = self._sdk["trade"].account_v2.get_account_balance(account_id)
+        body = _require_ok(res, "get_account_balance")
+        if isinstance(body, dict):
+            for key in ("totalAsset", "total_asset", "netLiquidation", "equity"):
+                if body.get(key) is not None:
+                    try:
+                        return float(body[key])
+                    except (TypeError, ValueError):
+                        pass
+            data = body.get("data")
+            if isinstance(data, dict):
+                for key in ("totalAsset", "total_asset", "netLiquidation", "equity"):
+                    if data.get(key) is not None:
+                        try:
+                            return float(data[key])
+                        except (TypeError, ValueError):
+                            pass
+        raise PaperTradingError(f"cannot parse balance from {body!r}")
+
+    def positions(self) -> dict[str, float]:
+        """Open positions as {symbol: quantity}."""
+        account_id = self.resolve_account()
+        res = self._sdk["trade"].account_v2.get_account_position(account_id)
+        body = _require_ok(res, "get_account_position")
+        rows = body if isinstance(body, list) else (body or {}).get("data") or []
+        out: dict[str, float] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            symbol = row.get("symbol") or row.get("tickerSymbol")
+            qty = row.get("position") or row.get("quantity") or row.get("qty")
+            if symbol and qty is not None:
+                try:
+                    quantity = float(qty)
+                except (TypeError, ValueError):
+                    continue
+                if quantity > 0:
+                    out[str(symbol).upper()] = quantity
+        return out
+
+    def open_orders(self) -> list[dict[str, Any]]:
+        account_id = self.resolve_account()
+        res = self._sdk["trade"].order_v3.get_order_open(account_id)
+        body = _require_ok(res, "get_order_open")
+        rows = body if isinstance(body, list) else (body or {}).get("data") or []
+        return [row for row in rows if isinstance(row, dict)]
+
+    # ── market data ───────────────────────────────────────
+    def bars(self, symbol: str, timespan: str, count: int) -> list[dict[str, Any]]:
+        res = self._sdk["data"].market_data.get_batch_history_bar(
+            [symbol.upper()], "US_STOCK", timespan, count=str(count)
+        )
+        body = _require_ok(res, f"get_batch_history_bar({symbol})")
+        return parse_bars(body)
+
+    # ── orders ────────────────────────────────────────────
+    def preview(self, orders: list[dict[str, Any]]) -> tuple[bool, Any]:
+        account_id = self.resolve_account()
+        res = self._sdk["trade"].order_v3.preview_order(account_id, orders)
+        status = getattr(res, "status_code", None)
+        body = _json_body(res)
+        return status == 200, body
+
+    def place(self, orders: list[dict[str, Any]]) -> tuple[bool, Any]:
+        account_id = self.resolve_account()
+        res = self._sdk["trade"].order_v3.place_order(account_id, orders)
+        status = getattr(res, "status_code", None)
+        body = _json_body(res)
+        return status == 200, body
+
+    def cancel(self, client_order_id: str) -> tuple[bool, Any]:
+        account_id = self.resolve_account()
+        res = self._sdk["trade"].order_v3.cancel_order(account_id, client_order_id)
+        status = getattr(res, "status_code", None)
+        body = _json_body(res)
+        return status == 200, body

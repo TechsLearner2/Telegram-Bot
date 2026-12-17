@@ -1,0 +1,156 @@
+"""Configuration for the paper-trading bot.
+
+Every value comes from the environment. Production trading is impossible by
+construction: the environment must be explicitly set to the sandbox and the
+API host is looked up from a hard-coded sandbox-only map — no env var can
+point this bot at a production Webull endpoint.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+# Sandbox / UAT hosts only. Production hosts are deliberately absent:
+# selecting a region outside this map refuses to start.
+SANDBOX_HOSTS: dict[str, str] = {
+    "us": "api.sandbox.webull.com",
+    "hk": "api.sandbox.webull.hk",
+    "my": "my-api.uat.webullbroker.com",
+    "sg": "sg-api.uat.webullbroker.com",
+    "au": "au-api.uat.webullbroker.com",
+    "uk": "uk-api.uat.webullbroker.com",
+    "th": "th-api.uat.webullbroker.com",
+}
+
+_SANDBOX_ALIASES = {"sandbox", "uat", "paper", "papertrade", "paper_trade"}
+
+
+def _env(environ: dict[str, str], name: str, default: str = "") -> str:
+    return (environ.get(name) or default).strip()
+
+
+def _env_int(environ: dict[str, str], name: str, default: int) -> int:
+    raw = _env(environ, name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
+
+
+def _env_float(environ: dict[str, str], name: str, default: float) -> float:
+    raw = _env(environ, name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from exc
+
+
+def _env_symbols(environ: dict[str, str]) -> tuple[str, ...]:
+    raw = _env(environ, "STRATEGY_SYMBOLS", "AAPL,MSFT,NVDA")
+    seen: list[str] = []
+    for part in raw.replace(";", ",").split(","):
+        sym = part.strip().upper()
+        if sym and sym not in seen:
+            seen.append(sym)
+    if not seen:
+        raise ValueError("STRATEGY_SYMBOLS must contain at least one symbol")
+    return tuple(seen)
+
+
+@dataclass(frozen=True)
+class Settings:
+    telegram_token: str = ""
+    owner_id: int = 0
+    webull_app_key: str = ""
+    webull_app_secret: str = ""
+    region: str = "my"
+    environment: str = "sandbox"
+    sandbox_host: str = ""
+    symbols: tuple[str, ...] = ("AAPL", "MSFT", "NVDA")
+    fast: int = 20
+    slow: int = 50
+    timespan: str = "M60"          # bar granularity for live signals
+    backtest_timespan: str = "D"   # bar granularity for /backtest
+    per_trade_notional: float = 1000.0
+    max_positions: int = 3
+    daily_max_loss: float = 200.0
+    poll_seconds: int = 60
+    fee_bps: float = 10.0
+    slippage_bps: float = 5.0
+    initial_equity: float = 10_000.0
+    db_path: str = "data/tradebot.db"
+    port: int = 8080
+
+
+def load_settings(environ: dict[str, str] | None = None) -> Settings:
+    """Build and validate Settings from the environment (or an injected map)."""
+    env = dict(os.environ if environ is None else environ)
+
+    telegram_token = _env(env, "TELEGRAM_BOT_TOKEN")
+    if not telegram_token:
+        raise ValueError("TELEGRAM_BOT_TOKEN is not set (get one from @BotFather)")
+
+    owner_id = _env_int(env, "TRADE_OWNER_ID", 0)
+    if owner_id <= 0:
+        raise ValueError("TRADE_OWNER_ID must be your numeric Telegram user ID")
+
+    app_key = _env(env, "WEBULL_APP_KEY")
+    app_secret = _env(env, "WEBULL_APP_SECRET")
+    if not app_key or not app_secret:
+        raise ValueError(
+            "WEBULL_APP_KEY / WEBULL_APP_SECRET are not set — generate sandbox keys "
+            "in the Webull Developer Console (paperTrade / UAT)"
+        )
+
+    environment = _env(env, "WEBULL_ENVIRONMENT", "sandbox").lower()
+    if environment not in _SANDBOX_ALIASES:
+        raise ValueError(
+            "WEBULL_ENVIRONMENT must name the sandbox (sandbox/uat/paper). "
+            "This bot refuses to run against production — real trading is out of scope."
+        )
+
+    region = _env(env, "WEBULL_REGION", "my").lower()
+    if region not in SANDBOX_HOSTS:
+        raise ValueError(
+            f"WEBULL_REGION={region!r} has no sandbox host configured "
+            f"(supported: {', '.join(sorted(SANDBOX_HOSTS))})"
+        )
+
+    fast = _env_int(env, "STRATEGY_FAST", 20)
+    slow = _env_int(env, "STRATEGY_SLOW", 50)
+    if fast < 2 or slow < 2 or fast >= slow:
+        raise ValueError("STRATEGY_FAST/STRATEGY_SLOW must satisfy 2 <= fast < slow")
+
+    per_trade_notional = _env_float(env, "RISK_PER_TRADE_NOTIONAL", 1000.0)
+    max_positions = _env_int(env, "RISK_MAX_POSITIONS", 3)
+    daily_max_loss = _env_float(env, "RISK_DAILY_MAX_LOSS", 200.0)
+    if per_trade_notional <= 0 or max_positions < 1 or daily_max_loss <= 0:
+        raise ValueError("risk limits must be positive (notional > 0, positions >= 1, loss > 0)")
+
+    return Settings(
+        telegram_token=telegram_token,
+        owner_id=owner_id,
+        webull_app_key=app_key,
+        webull_app_secret=app_secret,
+        region=region,
+        environment="sandbox",
+        sandbox_host=SANDBOX_HOSTS[region],
+        symbols=_env_symbols(env),
+        fast=fast,
+        slow=slow,
+        timespan=_env(env, "STRATEGY_TIMESPAN", "M60").upper(),
+        backtest_timespan=_env(env, "BACKTEST_TIMESPAN", "D").upper(),
+        per_trade_notional=per_trade_notional,
+        max_positions=max_positions,
+        daily_max_loss=daily_max_loss,
+        poll_seconds=max(15, _env_int(env, "TRADE_POLL_SECONDS", 60)),
+        fee_bps=_env_float(env, "BACKTEST_FEE_BPS", 10.0),
+        slippage_bps=_env_float(env, "BACKTEST_SLIPPAGE_BPS", 5.0),
+        initial_equity=_env_float(env, "BACKTEST_INITIAL_EQUITY", 10_000.0),
+        db_path=_env(env, "DB_PATH", "data/tradebot.db"),
+        port=max(1, _env_int(env, "PORT", 8080)),
+    )

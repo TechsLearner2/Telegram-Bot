@@ -1,0 +1,196 @@
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from tradebot.config import Settings
+from tradebot.executor import TradingExecutor, is_market_hours
+from tradebot.store import Store
+
+NY = ZoneInfo("America/New_York")
+WED_NOON = datetime(2026, 12, 16, 12, 0, tzinfo=NY)    # Wednesday
+SAT_NOON = datetime(2026, 12, 19, 12, 0, tzinfo=NY)    # Saturday
+
+# Hand-computed with fast=2, slow=3 (see test_strategy). The executor acts on
+# the FINAL signal, so each series ends exactly on its crossing bar.
+BUY_SERIES = [10.0, 10.0, 10.0, 10.0, 5.0, 5.0, 20.0]   # BUY @ 20 (i=6)
+SELL_SERIES = [10.0, 10.0, 10.0, 10.0, 5.0]             # SELL @ 5 (i=4)
+
+
+def _bars(closes):
+    return [
+        {"time": i, "open": c, "high": c, "low": c, "close": c, "volume": 1}
+        for i, c in enumerate(closes)
+    ]
+
+
+class FakeClient:
+    def __init__(self, closes=None, equity=10_000.0, positions=None,
+                 open_orders=None, preview_status=200, place_status=200):
+        self.closes = closes or []
+        self.equity = equity
+        self._positions = positions or {}
+        self._open_orders = open_orders or []
+        self.preview_status = preview_status
+        self.place_status = place_status
+        self.placed = []
+        self.previewed = []
+        self.bars_error = False
+
+    def balance(self):
+        return self.equity
+
+    def positions(self):
+        return dict(self._positions)
+
+    def open_orders(self):
+        return list(self._open_orders)
+
+    def bars(self, symbol, timespan, count):
+        if self.bars_error:
+            raise RuntimeError("feed down")
+        return _bars(self.closes)
+
+    def preview(self, orders):
+        self.previewed.append(orders)
+        return self.preview_status == 200, {"ok": self.preview_status == 200}
+
+    def place(self, orders):
+        self.placed.append(orders)
+        return self.place_status == 200, {"orderId": "o-1"}
+
+    def cancel(self, client_order_id):
+        return True, {}
+
+
+def _settings(**overrides) -> Settings:
+    base = dict(
+        telegram_token="t",
+        owner_id=7,
+        webull_app_key="k",
+        webull_app_secret="s",
+        region="us",
+        sandbox_host="api.sandbox.webull.com",
+        fast=2,
+        slow=3,
+        symbols=("AAPL",),
+        per_trade_notional=1000.0,
+        max_positions=3,
+        daily_max_loss=200.0,
+    )
+    base.update(overrides)
+    return Settings(**base)
+
+
+def _executor(settings, client, store, now=WED_NOON):
+    return TradingExecutor(settings, client, store, now_fn=lambda: now)
+
+
+# ── market hours ─────────────────────────────────────────
+
+def test_market_hours_gate():
+    assert is_market_hours(WED_NOON)
+    assert not is_market_hours(SAT_NOON)
+    assert not is_market_hours(datetime(2026, 12, 16, 8, 0, tzinfo=NY))   # pre-open
+    assert not is_market_hours(datetime(2026, 12, 16, 16, 0, tzinfo=NY))   # at close
+    assert is_market_hours(datetime(2026, 12, 16, 15, 59, tzinfo=NY))
+
+
+# ── cycle behaviour ──────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_cycle_skips_when_market_closed():
+    store = Store(":memory:")
+    client = FakeClient(closes=BUY_SERIES)
+    summary = await _executor(_settings(), client, store, now=SAT_NOON).cycle()
+    assert summary["skipped"] == "market_closed"
+    assert not client.placed
+
+
+@pytest.mark.asyncio
+async def test_kill_switch_stops_cycle():
+    store = Store(":memory:")
+    store.set_kill(True)
+    client = FakeClient(closes=BUY_SERIES)
+    summary = await _executor(_settings(), client, store).cycle()
+    assert summary["killed"]
+    assert summary["skipped"] == "killed"
+    assert not client.placed
+
+
+@pytest.mark.asyncio
+async def test_buy_flow_previews_then_places_and_logs():
+    store = Store(":memory:")
+    client = FakeClient(closes=BUY_SERIES)
+    summary = await _executor(_settings(), client, store).cycle()
+
+    assert summary["market_open"] is True
+    assert client.previewed, "preview must happen"
+    assert len(client.placed) == 1, "exactly one order placed"
+    order = client.placed[0][0]
+    assert order["side"] == "BUY"
+    assert order["symbol"] == "AAPL"
+    assert order["quantity"] == "50"          # 1000 notional / 20 price
+    assert order["order_type"] == "LIMIT"
+
+    row = store._conn.execute("SELECT status, side FROM orders").fetchone()
+    assert row["status"] == "submitted" and row["side"] == "BUY"
+
+    day = WED_NOON.date().isoformat()
+    assert store.day_start_equity(day) == pytest.approx(10_000.0)
+
+
+@pytest.mark.asyncio
+async def test_sell_flow_closes_held_position():
+    store = Store(":memory:")
+    client = FakeClient(closes=SELL_SERIES, positions={"AAPL": 10.0})
+    await _executor(_settings(), client, store).cycle()
+    assert len(client.placed) == 1
+    order = client.placed[0][0]
+    assert order["side"] == "SELL"
+    assert order["quantity"] == "10"
+
+
+@pytest.mark.asyncio
+async def test_daily_loss_cap_blocks_buys():
+    store = Store(":memory:")
+    store.set_day_start_equity(WED_NOON.date().isoformat(), 12_000.0)
+    client = FakeClient(closes=BUY_SERIES, equity=10_000.0)  # -2000 vs cap 200
+    summary = await _executor(_settings(), client, store).cycle()
+    assert not client.placed
+    assert any("blocked BUY" in action for action in summary["actions"])
+    events = store.recent_events(50)
+    assert any(kind == "risk_block" for _, kind, _ in events)
+
+
+@pytest.mark.asyncio
+async def test_preview_rejection_never_places():
+    store = Store(":memory:")
+    client = FakeClient(closes=BUY_SERIES, preview_status=400)
+    await _executor(_settings(), client, store).cycle()
+    assert not client.placed
+    row = store._conn.execute("SELECT status FROM orders").fetchone()
+    assert row["status"] == "preview_rejected"
+
+
+@pytest.mark.asyncio
+async def test_pending_order_blocks_duplicate_entry():
+    store = Store(":memory:")
+    client = FakeClient(
+        closes=BUY_SERIES,
+        open_orders=[{"client_order_id": "x", "symbol": "AAPL"}],
+    )
+    summary = await _executor(_settings(), client, store).cycle()
+    assert not client.placed
+    assert any("blocked BUY" in action for action in summary["actions"])
+
+
+@pytest.mark.asyncio
+async def test_bars_failure_is_logged_not_fatal():
+    store = Store(":memory:")
+    client = FakeClient(closes=BUY_SERIES)
+    client.bars_error = True
+    summary = await _executor(_settings(), client, store).cycle()
+    assert summary["market_open"] is True
+    assert any(kind == "bars_error" for _, kind, _ in store.recent_events(20))
+    assert not client.placed

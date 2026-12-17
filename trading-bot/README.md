@@ -1,0 +1,92 @@
+# 📈 Paper Trading Bot (Webull sandbox)
+
+A **separate Telegram bot** that auto-trades a simple, explicit strategy in
+Webull's **paper-trading sandbox** (play money, simulated fills) and reports
+to you in chat. Shares this repo with ADHITHIYA but is a standalone process
+with its own token, Dockerfile and Render service.
+
+> **This bot cannot touch real money.** The API host is picked from a
+> hard-coded sandbox-only map; production Webull endpoints are not in the
+> map, and `WEBULL_ENVIRONMENT` must name the sandbox or the bot refuses
+> to start.
+
+## How it works
+
+```
+Telegram (/status /positions /kill /backtest …)
+        │
+        ▼
+tradebot.executor  ── every TRADE_POLL_SECONDS, US market hours only:
+   bars → SMA(fast/slow) cross → risk checks → preview order → place order
+        │
+        ▼
+Webull OpenAPI sandbox (api.sandbox.webull.com / my-api.uat.webullbroker.com)
+        +
+SQLite (events, orders, kill flag, day-start equity)
+```
+
+* **Strategy** — SMA(20/50) crossover on hourly bars, long-only, explicit
+  entry/exit rules (`tradebot/strategy.py`).
+* **Risk guardrails** (`tradebot/risk.py`) — kill switch, max concurrent
+  positions, per-trade notional sizing, daily loss cap vs day-start equity,
+  no duplicate orders per symbol.
+* **Preview first** — every order is previewed; only a clean preview is
+  followed by a place. Every state change is logged.
+* **Backtest** — `/backtest AAPL` runs the same rules over daily bars with
+  fees (10 bps) + slippage (5 bps) per side and reports return, max
+  drawdown, and win rate.
+
+## Setup
+
+1. **Bot token** — talk to [@BotFather](https://t.me/BotFather) → `/newbot`
+   → copy the token.
+2. **Webull sandbox keys** (auto-approved in minutes):
+   * Log in at your broker's developer console
+     (US: webull.com → avatar → **Developer Tool** → My Application;
+     MY: webull.com.my/open-api-management).
+   * Switch the console to **paperTrade / UAT** → *Apply for OpenAPI* →
+     **API Keys Management** → *Generate Key* → copy App Key + App Secret.
+3. **Env vars** — copy `.env.example` → `.env` and fill in
+   (`TELEGRAM_BOT_TOKEN`, `TRADE_OWNER_ID`, `WEBULL_APP_KEY`,
+   `WEBULL_APP_SECRET`, region). `TRADE_OWNER_ID` is your numeric user ID
+   (ask `@userinfobot`).
+4. **Run locally**:
+   ```bash
+   cd trading-bot
+   python -m venv .venv && .venv/bin/pip install -r requirements.txt
+   python main.py
+   ```
+5. **Deploy (Render)** — new Web Service → this repo → **Root Directory:
+   `trading-bot`** → Docker → set the env vars above → deploy. `GET /health`
+   returns `trading-bot alive | mode=SANDBOX …`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `/status` | Mode, market state, kill switch, equity, daily P&L, positions |
+| `/positions` | Open sandbox positions |
+| `/log [n]` | Last *n* state changes (default 10) |
+| `/backtest AAPL [fast] [low]` | SMA cross backtest with fees/slippage |
+| `/kill` | Halt trading **and cancel open orders** |
+| `/resume` | Clear the kill switch |
+
+Only `TRADE_OWNER_ID` is obeyed; everyone else gets "Not authorized."
+
+## Known limitations (v1, by design)
+
+* US market hours only (Mon–Fri 9:30–16:00 ET) — **holiday calendar not
+  modelled**; the bot simply skips closed days.
+* Sandbox market data is delayed (~15 min) and fills are simulated by
+  Webull — backtest ≠ live results.
+* One signal per symbol per poll; no partial exits, no shorting, no options.
+* Rate limits: sandbox allows ~30 requests/min — the default 3-symbol /
+  60 s poll uses well under that.
+
+## Tests
+
+```bash
+python -m pytest trading-bot/tests -q
+```
+
+All tests run offline against fake SDK objects — no keys, no network.

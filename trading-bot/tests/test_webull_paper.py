@@ -1,0 +1,217 @@
+import pytest
+
+from tradebot.config import Settings
+from tradebot.webull_paper import (
+    PaperTradingError,
+    WebullPaperClient,
+    build_order,
+    parse_bars,
+)
+
+
+def _settings(**overrides) -> Settings:
+    base = dict(
+        telegram_token="t",
+        owner_id=7,
+        webull_app_key="k",
+        webull_app_secret="s",
+        region="us",
+        environment="sandbox",
+        sandbox_host="api.sandbox.webull.com",
+    )
+    base.update(overrides)
+    return Settings(**base)
+
+
+class FakeRes:
+    def __init__(self, status=200, body=None):
+        self.status_code = status
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+class FakeAccountV2:
+    def __init__(self):
+        self.balance_body = {"totalAsset": "25000.5"}
+        self.position_body = [
+            {"symbol": "AAPL", "position": "12"},
+            {"symbol": "MSFT", "position": "0"},
+            {"symbol": "bad", "position": "x"},
+        ]
+
+    def get_account_list(self):
+        return FakeRes(200, [{"accountId": "acct-1"}])
+
+    def get_account_balance(self, account_id):
+        assert account_id == "acct-1"
+        return FakeRes(200, self.balance_body)
+
+    def get_account_position(self, account_id):
+        assert account_id == "acct-1"
+        return FakeRes(200, self.position_body)
+
+
+class FakeOrderV3:
+    def __init__(self):
+        self.preview_status = 200
+        self.place_status = 200
+        self.open_body = []
+
+    def preview_order(self, account_id, orders, client_combo_order_id=None):
+        return FakeRes(self.preview_status, {"ok": True})
+
+    def place_order(self, account_id, orders, client_combo_order_id=None):
+        return FakeRes(self.place_status, {"orderId": "o-1"})
+
+    def get_order_open(self, account_id):
+        return FakeRes(200, self.open_body)
+
+    def cancel_order(self, account_id, client_order_id):
+        return FakeRes(200, {"cancelled": True})
+
+
+class FakeMarketData:
+    def __init__(self):
+        self.body = {
+            "result": [
+                {
+                    "symbol": "AAPL",
+                    "result": [
+                        {"time": "2026-12-15", "open": "1", "high": "2",
+                         "low": "0.5", "close": "1.5", "volume": "100"},
+                        {"time": "bad-row", "open": "x"},
+                    ],
+                }
+            ]
+        }
+
+    def get_batch_history_bar(self, symbols, category, timespan, count="200", **kw):
+        assert symbols == ["AAPL"] and category == "US_STOCK"
+        return FakeRes(200, self.body)
+
+
+def _fake_sdk():
+    from types import SimpleNamespace
+
+    return {
+        "trade": SimpleNamespace(account_v2=FakeAccountV2(), order_v3=FakeOrderV3()),
+        "data": SimpleNamespace(market_data=FakeMarketData()),
+    }
+
+
+# ── guards ───────────────────────────────────────────────
+
+def test_client_refuses_non_sandbox_environment():
+    with pytest.raises(PaperTradingError, match="sandbox"):
+        WebullPaperClient(_settings(environment="production"),
+                          sdk=_fake_sdk())
+
+
+def test_client_refuses_host_mismatch():
+    with pytest.raises(PaperTradingError, match="mismatch"):
+        WebullPaperClient(_settings(sandbox_host="api.webull.com"), sdk=_fake_sdk())
+
+
+def test_client_refuses_non_sandbox_host_in_map(monkeypatch):
+    import tradebot.webull_paper as wp
+
+    monkeypatch.setattr(wp, "SANDBOX_HOSTS", {"xx": "api.webull.com"})
+    with pytest.raises(PaperTradingError, match="non-sandbox"):
+        WebullPaperClient(_settings(region="xx", sandbox_host="api.webull.com"),
+                          sdk=_fake_sdk())
+
+
+# ── order building ───────────────────────────────────────
+
+def test_build_order_shape():
+    orders = build_order("aapl", "BUY", 5, 123.4567, client_order_id="cid1")
+    assert len(orders) == 1
+    order = orders[0]
+    assert order["symbol"] == "AAPL"
+    assert order["side"] == "BUY"
+    assert order["quantity"] == "5"
+    assert order["order_type"] == "LIMIT"
+    assert order["limit_price"] == "123.4567"
+    assert order["market"] == "US"
+    assert order["instrument_type"] == "EQUITY"
+    assert order["time_in_force"] == "DAY"
+    assert order["client_order_id"] == "cid1"
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"side": "HOLD"},
+    {"quantity": 0},
+    {"limit_price": 0},
+])
+def test_build_order_validates(kwargs):
+    params = {"symbol": "AAPL", "side": "BUY", "quantity": 1, "limit_price": 10.0}
+    params.update(kwargs)
+    with pytest.raises(ValueError):
+        build_order(**params)
+
+
+# ── parsing ──────────────────────────────────────────────
+
+def test_parse_bars_grouped_envelope():
+    payload = {"result": [{"symbol": "AAPL", "result": [
+        {"time": "t", "open": "1", "high": "2", "low": "0.5", "close": "1.5", "volume": "9"},
+    ]}]}
+    bars = parse_bars(payload)
+    assert len(bars) == 1
+    assert bars[0]["close"] == 1.5 and bars[0]["volume"] == 9.0
+
+
+def test_parse_bars_flat_list_and_junk_rows():
+    bars = parse_bars([
+        {"time": "t", "open": 1, "high": 2, "low": 0.5, "close": 1.5},
+        "not-a-dict",
+        {"close": "NaN?"},          # missing fields → skipped
+    ])
+    assert len(bars) == 1
+
+
+def test_parse_bars_empty_and_wrong_type():
+    assert parse_bars(None) == []
+    assert parse_bars({"result": []}) == []
+    assert parse_bars("boom") == []
+
+
+# ── live-ish wrapper against fake SDK ────────────────────
+
+def test_account_balance_positions_and_orders():
+    client = WebullPaperClient(_settings(), sdk=_fake_sdk())
+    assert client.resolve_account() == "acct-1"
+    assert client.balance() == pytest.approx(25000.5)
+    positions = client.positions()
+    assert positions == {"AAPL": 12.0}   # zero/invalid rows dropped
+    assert client.open_orders() == []
+
+
+def test_bars_call_and_parse():
+    client = WebullPaperClient(_settings(), sdk=_fake_sdk())
+    bars = client.bars("aapl", "M60", 55)
+    assert len(bars) == 1 and bars[0]["close"] == 1.5
+
+
+def test_preview_and_place_flags():
+    sdk = _fake_sdk()
+    client = WebullPaperClient(_settings(), sdk=sdk)
+    orders = build_order("AAPL", "BUY", 1, 10.0)
+    ok, body = client.preview(orders)
+    assert ok and body == {"ok": True}
+    ok, body = client.place(orders)
+    assert ok and body == {"orderId": "o-1"}
+
+    sdk["trade"].order_v3.preview_status = 500
+    ok, _ = client.preview(orders)
+    assert not ok
+
+
+def test_errors_raise_paper_trading_error():
+    sdk = _fake_sdk()
+    sdk["trade"].account_v2.get_account_list = lambda: FakeRes(500, {"err": 1})
+    client = WebullPaperClient(_settings(), sdk=sdk)
+    with pytest.raises(PaperTradingError, match="get_account_list"):
+        client.resolve_account()
