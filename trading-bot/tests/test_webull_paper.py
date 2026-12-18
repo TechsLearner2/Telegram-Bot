@@ -228,3 +228,69 @@ def test_sdk_connect_failure_becomes_paper_trading_error(monkeypatch):
     monkeypatch.setattr(trade_mod, "TradeClient", boom)
     with pytest.raises(PaperTradingError, match="cannot initialize sandbox SDK"):
         WebullPaperClient(_settings())
+
+
+# ── balance parsing across Webull payload generations ───────
+
+# Exact payload from Render logs (2026-12-18) that broke the live bot:
+LIVE_BALANCE_PAYLOAD = {
+    "total_asset_currency": "USD",
+    "total_net_liquidation_value": "1000000.00",
+    "total_market_value": "0.00",
+    "total_cash_balance": "1000000.00",
+    "total_unrealized_profit_loss": "0.00",
+    "total_day_profit_loss": "0.00",
+    "day_trades_left": "UNLIMITED",
+    "maintenance_margin": "0.00",
+    "open_margin_calls": [],
+    "account_currency_assets": [
+        {
+            "currency": "USD",
+            "net_liquidation_value": "1000000.00",
+            "market_value": "0.00",
+            "cash_balance": "1000000.00",
+            "option_buying_power": "1000000.00",
+            "day_buying_power": "4000000",
+            "overnight_buying_power": "2000000.00",
+            "night_trading_buying_power": "1000000.00",
+            "unrealized_profit_loss": "0.00",
+            "day_profit_loss": "0.00",
+        }
+    ],
+}
+
+
+def test_parse_balance_live_webull_payload():
+    from tradebot.webull_paper import parse_balance
+
+    assert parse_balance(LIVE_BALANCE_PAYLOAD) == 1_000_000.0
+
+
+def test_parse_balance_legacy_shapes_still_work():
+    from tradebot.webull_paper import parse_balance
+
+    assert parse_balance({"totalAsset": "25000.5"}) == 25000.5
+    assert parse_balance({"total_asset": 100}) == 100.0
+    assert parse_balance({"data": {"netLiquidation": "42"}}) == 42.0
+    assert parse_balance({"data": {"equity": 7.5}}) == 7.5
+    assert parse_balance(
+        {"account_currency_assets": [{"net_liquidation_value": "10.5"}]}
+    ) == 10.5
+
+
+def test_parse_balance_prefers_newest_key():
+    from tradebot.webull_paper import parse_balance
+
+    # When several keys coexist, total_net_liquidation_value wins.
+    body = {"totalAsset": "1.0", "total_net_liquidation_value": "2.0"}
+    assert parse_balance(body) == 2.0
+
+
+def test_parse_balance_garbage_still_raises():
+    import pytest
+
+    from tradebot.webull_paper import PaperTradingError, parse_balance
+
+    for bad in (None, [1, 2], "1000", {"foo": "bar"}, {"totalAsset": "not-a-number"}):
+        with pytest.raises(PaperTradingError):
+            parse_balance(bad)
