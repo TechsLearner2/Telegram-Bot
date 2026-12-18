@@ -31,6 +31,7 @@ HELP_TEXT = (
     "*AI advisor*\n"
     "💬 Just send me a message — I answer from live sandbox state + a trained "
     "trading knowledge base. Advisory only; the AI never places orders.\n"
+    "/research <question> — live web research (needs AI_WEB_SEARCH=1)\n"
     "\n"
     "*Security (owner)*\n"
     "/lockstatus — passcode & breach status\n"

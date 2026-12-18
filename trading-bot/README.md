@@ -69,6 +69,7 @@ SQLite (events, orders, kill flag, day-start equity)
 | `/log [n]` | Last *n* state changes (default 10) |
 | `/backtest AAPL [fast] [low]` | SMA cross backtest with fees/slippage |
 | *(any message)* | AI advisor replies with **live-state analysis** + trained knowledge — advisory only, never executes |
+| `/research <question>` | **Live web research** (OpenRouter web-search plugin) + sandbox state — needs `AI_WEB_SEARCH=1` |
 | `/kill` | Halt trading **and cancel open orders** |
 | `/resume` | Clear the kill switch |
 
@@ -90,6 +91,14 @@ Configure it with three env vars (see `.env.example`):
 | `AI_KEY` | *(empty = disabled)* | API key; without it plain messages reply "not configured" and boot is unaffected |
 | `AI_BASE_URL` | `https://openrouter.ai/api/v1` | any OpenRouter-compatible endpoint |
 | `AI_MODEL` | `openrouter/free` | model id — prefer a concrete one (e.g. `openai/gpt-4o-mini`); the free auto-router can return empty answers |
+| `AI_WEB_SEARCH` | `0` | `1` = web-search plugin for `/research` (and plain answers) |
+
+**Research (`/research`)** — same pattern as ADHITHIYA's `/research`: queries
+go through OpenRouter's **web-search plugin** (`plugins:[{type:"web"}]`) so
+answers cite current information, while the prompt still carries live sandbox
+state. Gated by `AI_WEB_SEARCH=1` (off by default — web-search calls cost
+extra per query). If the configured model can't use the plugin, the bot says
+so and names the fix. Plain messages also get web context when the flag is on.
 
 **Advisory only, by construction:** the advisor module has no import of — and
 no reference to — order placement, cancellation, or the kill switch. It reads

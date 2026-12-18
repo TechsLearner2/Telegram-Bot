@@ -90,6 +90,7 @@ def main() -> int:
         ("kill", handlers.cmd_kill),
         ("resume", handlers.cmd_resume),
         ("backtest", handlers.cmd_backtest),
+        ("research", ai.cmd_research),
         ("lockstatus", auth.lock_status),
         ("setpasscode", auth.set_passcode),
         ("allow", auth.allow_command),

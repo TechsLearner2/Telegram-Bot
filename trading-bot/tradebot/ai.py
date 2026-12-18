@@ -169,11 +169,22 @@ def system_prompt() -> str:
     return SYSTEM_PROMPT + "\n\n=== TRADING KNOWLEDGE BASE (study material) ===\n" + brain
 
 
+def ai_web_search_enabled(services: SimpleNamespace) -> bool:
+    """True when the AI_WEB_SEARCH=1 flag authorizes web-search payloads."""
+    return bool(getattr(services.settings, "ai_web_search", False))
+
+
+def _web_search_payload() -> list[dict]:
+    """OpenRouter built-in web search plugin (same contract as ADHITHIYA)."""
+    return [{"type": "web", "max_search_results": 4}]
+
+
 async def ask_advisor(
     services: SimpleNamespace,
     question: str,
     state_block: str,
     *,
+    research: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> str:
     """One chat-completions call, with a single retry on empty content.
@@ -194,6 +205,8 @@ async def ask_advisor(
         "max_tokens": 1600,
         "temperature": 0.3,
     }
+    if research or ai_web_search_enabled(services):
+        payload["plugins"] = _web_search_payload()
     url = settings.ai_base_url.rstrip("/") + "/chat/completions"
     headers = {
         "Authorization": f"Bearer {settings.ai_key}",
@@ -224,6 +237,90 @@ async def ask_advisor(
         f"the model returned no text (finish_reason={finish}) — ask again, or set "
         "AI_MODEL to a concrete model such as openai/gpt-4o-mini instead of openrouter/free"
     )
+
+
+async def researcher(
+    services: SimpleNamespace,
+    question: str,
+    state_block: str,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> str:
+    """Web-search-backed research answer (ADHITHIYA /research pattern)."""
+    try:
+        return await ask_advisor(
+            services, question, state_block, research=True, transport=transport
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 400:
+            raise httpx.HTTPStatusError(
+                "this model does not support OpenRouter's web-search plugin — "
+                "set AI_WEB_SEARCH=0 in the bot's environment (or pick a "
+                "web-capable AI_MODEL such as openai/gpt-4o-mini)",
+                request=exc.request,
+                response=exc.response,
+            ) from None
+        raise
+
+
+async def cmd_research(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Command: research a question over the live web + sandbox state."""
+    services = _services(context)
+    user = update.effective_user
+    message = update.effective_message
+    if user is None or message is None:
+        return
+    if not auth.can_access(services, user.id):
+        return await message.reply_text("Not authorized.")
+    if not services.settings.ai_key:
+        return await message.reply_text(NOT_CONFIGURED, parse_mode="Markdown")
+
+    query = " ".join(context.args).strip() if context.args else ""
+    if not query:
+        return await message.reply_text(
+            "Usage: /research <your question>\n"
+            "Example: /research what is driving semiconductors this week?"
+        )
+    if not ai_web_search_enabled(services):
+        return await message.reply_text(
+            "🌐 Web search is OFF. Set `AI_WEB_SEARCH=1` in the bot's "
+            "environment (Render → Environment → Add Variable → Deploy), "
+            "then try again.",
+            parse_mode="Markdown",
+        )
+
+    try:
+        services.store.log_event("research", f"q: {query[:120]}")
+    except Exception:  # noqa: BLE001 — audit trail must not block the reply
+        logger.warning("could not audit-log research question", exc_info=True)
+
+    try:
+        await message.chat.send_action("typing")
+    except Exception:  # noqa: BLE001 — cosmetic only
+        pass
+
+    try:
+        state_block = await asyncio.wait_for(
+            build_state_block(services), timeout=STATE_TIMEOUT_SECONDS
+        )
+        answer = await researcher(services, query, state_block)
+    except (asyncio.TimeoutError, TimeoutError):
+        logger.warning("research state gathering timed out after %.0fs", STATE_TIMEOUT_SECONDS)
+        return await message.reply_text(
+            "🤖 Research timed out while gathering live state — the sandbox API "
+            "may be slow; try again in a moment."
+        )
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        logger.warning("research provider HTTP %s", status)
+        return await message.reply_text(f"🤖 Research failed (HTTP {status}): {str(exc)[:300]}")
+    except Exception as exc:  # noqa: BLE001 — one failed query must not crash the bot
+        logger.exception("research failed")
+        return await message.reply_text(f"🤖 Research failed: {str(exc)[:300]}")
+
+    if len(answer) > 4000:
+        answer = answer[:4000] + " …"
+    await message.reply_text(answer)
 
 
 async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
