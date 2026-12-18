@@ -341,3 +341,112 @@ async def test_build_state_block_reports_kill_switch_and_degrades_gracefully():
     assert "Positions: AAPL x3" in block
     assert "Signal NVDA:" in block
     assert "[kill]" in block
+
+
+# ── /research + web-search plugin (ADHITHIYA pattern) ────────
+
+@pytest.mark.asyncio
+async def test_web_search_payload_attached_when_enabled():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "found it"}}]})
+
+    services = _services(ai_key="sk-test", ai_web_search=True)
+    answer = await ai.ask_advisor(
+        services, "q", "state", transport=httpx.MockTransport(handler)
+    )
+    assert answer == "found it"
+    assert seen["body"]["plugins"] == [{"type": "web", "max_search_results": 4}]
+
+
+@pytest.mark.asyncio
+async def test_plain_answers_omit_plugins_when_disabled():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "plain"}}]})
+
+    services = _services(ai_key="sk-test")  # AI_WEB_SEARCH off (default)
+    await ai.ask_advisor(services, "q", "state", transport=httpx.MockTransport(handler))
+    assert "plugins" not in seen["body"]
+
+
+@pytest.mark.asyncio
+async def test_researcher_raises_descriptive_400_hint():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["plugins"], "research must attach web plugin"
+        return httpx.Response(400, json={"error": {"message": "no web here"}})
+
+    services = _services(ai_key="sk-test")
+    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+        await ai.researcher(services, "q", "state", transport=httpx.MockTransport(handler))
+    assert excinfo.value.response.status_code == 400
+    assert "web-search plugin" in str(excinfo.value)
+    assert "AI_WEB_SEARCH" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_cmd_research_success(monkeypatch):
+    services = _services(ai_key="sk-test", ai_web_search=True)
+    services.store.log_event("boot", "x")
+    captured = {}
+
+    async def fake_researcher(services_arg, question, state_block, **kwargs):
+        captured["question"] = question
+        return "Researched answer with sources."
+
+    monkeypatch.setattr(ai, "researcher", fake_researcher)
+    update = _update(text="/research what is driving chips?")
+    ctx = _context(services, ["what", "is", "driving", "chips?"])
+    await ai.cmd_research(update, ctx)
+
+    text = await _reply_text(update)
+    assert text == "Researched answer with sources."
+    assert captured["question"] == "what is driving chips?"
+    kinds = [kind for _ts, kind, _detail in services.store.recent_events(10)]
+    assert "research" in kinds
+    assert services.executor.mock_calls == []
+
+
+@pytest.mark.asyncio
+async def test_cmd_research_empty_query_usage_hint():
+    services = _services(ai_key="sk-test", ai_web_search=True)
+    update = _update(text="/research")
+    await ai.cmd_research(update, _context(services, []))
+    text = await _reply_text(update)
+    assert "Usage: /research" in text
+
+
+@pytest.mark.asyncio
+async def test_cmd_research_disabled_web_hint(monkeypatch):
+    services = _services(ai_key="sk-test")  # web search OFF
+    researcher = AsyncMock()
+    monkeypatch.setattr(ai, "researcher", researcher)
+    update = _update(text="/research q")
+    await ai.cmd_research(update, _context(services, ["q"]))
+    text = await _reply_text(update)
+    assert "AI_WEB_SEARCH=1" in text
+    researcher.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cmd_research_unconfigured(monkeypatch):
+    services = _services(ai_key="")
+    researcher = AsyncMock()
+    monkeypatch.setattr(ai, "researcher", researcher)
+    update = _update(text="/research q")
+    await ai.cmd_research(update, _context(services, ["q"]))
+    text = await _reply_text(update)
+    assert "not configured" in text
+    researcher.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cmd_research_denied_for_stranger_when_lock_off():
+    services = _services(ai_key="sk-test", ai_web_search=True)  # lock off → owner only
+    update = _update(uid=GUEST, text="/research q")
+    await ai.cmd_research(update, _context(services, ["q"]))
+    assert (await _reply_text(update)) == "Not authorized."

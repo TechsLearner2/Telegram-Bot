@@ -90,6 +90,7 @@ class Settings:
     ai_base_url: str = "https://openrouter.ai/api/v1"
     ai_model: str = "openrouter/free"
     ai_cooldown_seconds: float = 5.0
+    ai_web_search: bool = False
     # ADHITHIYA-style passcode lock (empty = lock off → owner-only, as before)
     bot_passcode: str = ""
     max_passcode_attempts: int = 5
@@ -167,6 +168,7 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
         ai_base_url=_env(env, "AI_BASE_URL", "https://openrouter.ai/api/v1"),
         ai_model=_env(env, "AI_MODEL", "openrouter/free"),
         ai_cooldown_seconds=max(0.0, _env_float(env, "AI_COOLDOWN_SECONDS", 5.0)),
+        ai_web_search=_env(env, "AI_WEB_SEARCH", "").strip().lower() in {"1", "true", "yes", "on"},
         bot_passcode=_env(env, "BOT_PASSCODE"),
         max_passcode_attempts=max(1, _env_int(env, "PASSCODE_MAX_ATTEMPTS", 5)),
         passcode_lockout_seconds=max(30, _env_int(env, "PASSCODE_LOCKOUT_SECONDS", 900)),
