@@ -29,6 +29,60 @@ class PaperTradingError(RuntimeError):
     """Raised when the sandbox API rejects a call or returns an unexpected shape."""
 
 
+# Equity keys seen across Webull/SDK payload generations, newest first.
+# Live shape observed 2026-12: {'total_net_liquidation_value': '1000000.00', ...}
+_BALANCE_KEYS = (
+    "total_net_liquidation_value",
+    "totalAsset",
+    "total_asset",
+    "netLiquidation",
+    "equity",
+    "total_net_liquidation",
+    "net_liquidation_value",
+)
+
+
+def _first_number(source: dict) -> float | None:
+    for key in _BALANCE_KEYS:
+        val = source.get(key)
+        if val is None:
+            continue
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def parse_balance(body) -> float:
+    """Extract total equity from any known balance payload shape.
+
+    Webull has changed key names across API/SDK versions — newest shape
+    first, then legacy keys, then a nested ``data`` dict, then the first
+    ``account_currency_assets`` entry as a last resort.
+    """
+    if isinstance(body, dict):
+        found = _first_number(body)
+        if found is not None:
+            return found
+        data = body.get("data")
+        if isinstance(data, dict):
+            found = _first_number(data)
+            if found is not None:
+                return found
+        assets = body.get("account_currency_assets")
+        if isinstance(assets, list) and assets and isinstance(assets[0], dict):
+            for key in ("net_liquidation_value", "netLiquidation", "equity"):
+                val = assets[0].get(key)
+                if val is None:
+                    continue
+                try:
+                    return float(val)
+                except (TypeError, ValueError):
+                    continue
+    raise PaperTradingError(f"cannot parse balance from {body!r}")
+
+
 def build_order(
     symbol: str,
     side: str,
@@ -172,22 +226,7 @@ class WebullPaperClient:
         account_id = self.resolve_account()
         res = self._sdk["trade"].account_v2.get_account_balance(account_id)
         body = _require_ok(res, "get_account_balance")
-        if isinstance(body, dict):
-            for key in ("totalAsset", "total_asset", "netLiquidation", "equity"):
-                if body.get(key) is not None:
-                    try:
-                        return float(body[key])
-                    except (TypeError, ValueError):
-                        pass
-            data = body.get("data")
-            if isinstance(data, dict):
-                for key in ("totalAsset", "total_asset", "netLiquidation", "equity"):
-                    if data.get(key) is not None:
-                        try:
-                            return float(data[key])
-                        except (TypeError, ValueError):
-                            pass
-        raise PaperTradingError(f"cannot parse balance from {body!r}")
+        return parse_balance(body)
 
     def positions(self) -> dict[str, float]:
         """Open positions as {symbol: quantity}."""
