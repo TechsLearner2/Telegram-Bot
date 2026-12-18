@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
+import re
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -24,6 +25,8 @@ HELP_TEXT = (
     "/positions — open sandbox positions\n"
     "/log [n] — last n state changes (default 10)\n"
     "/backtest AAPL [fast] [slow] — SMA cross backtest with fees\n"
+    "/symbols — active trading universe\n"
+    "/addsym TSLA [AMD …] · /delsym TSLA — trade ANY stock (owner)\n"
     "/kill — halt trading + cancel open orders (owner)\n"
     "/resume — clear the kill switch (owner)\n"
     "/help — this message\n"
@@ -32,6 +35,7 @@ HELP_TEXT = (
     "💬 Just send me a message — I answer from live sandbox state + a trained "
     "trading knowledge base. Advisory only; the AI never places orders.\n"
     "/research <question> — live web research (needs AI_WEB_SEARCH=1)\n"
+    "💬 Mention any ticker ($NVDA, “analyze TSLA”) — the AI fetches live data for it\n"
     "\n"
     "*Security (owner)*\n"
     "/lockstatus — passcode & breach status\n"
@@ -241,3 +245,122 @@ async def cmd_backtest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         f"Fees {settings.fee_bps:g} bps + slippage {settings.slippage_bps:g} bps per side",
         parse_mode="Markdown",
     )
+
+
+_SYM_RE = re.compile(r"^[A-Z]{1,6}(?:\.[A-Z])?$")
+MAX_UNIVERSE = 20
+
+
+async def cmd_symbols(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """List the active strategy universe (unlimited additions via /addsym)."""
+    services = _services(context)
+    if not _can_read(update, services):
+        return await _deny(update)
+    active = services.store.get_symbols(services.settings.symbols)
+    text = (
+        "📚 *Strategy universe*\n"
+        f"Active: {', '.join(active)}\n"
+        f"Boot default: {', '.join(services.settings.symbols)} · cap {MAX_UNIVERSE}\n"
+        "\nThe AI analyzes *any* ticker you mention — /addsym adds a stock to "
+        "*auto-trading* (same risk caps).\n"
+        "Owner: `/addsym TSLA [AMD …]` · `/delsym TSLA`"
+    )
+    await update.effective_message.reply_text(text, parse_mode="Markdown")
+
+
+async def cmd_addsym(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: add any ticker to the live strategy universe."""
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+    args = [a.strip().upper() for a in context.args if a and a.strip()]
+    if not args:
+        return await update.effective_message.reply_text(
+            "Usage: /addsym <TICKER> [more tickers] — e.g. /addsym TSLA AMD"
+        )
+    invalid = [a for a in args if not _SYM_RE.match(a)]
+    if invalid:
+        return await update.effective_message.reply_text(
+            f"❌ Not a valid ticker: {', '.join(invalid)} "
+            "(letters, optional .A class share — e.g. BRK.B)"
+        )
+    active = list(services.store.get_symbols(services.settings.symbols))
+    to_add = [s for s in args if s not in active]
+    dupes = [s for s in args if s in active]
+    if len(active) + len(to_add) > MAX_UNIVERSE:
+        return await update.effective_message.reply_text(
+            f"❌ Universe cap is {MAX_UNIVERSE} symbols — /delsym some first."
+        )
+    active.extend(to_add)
+    services.store.set_symbols(active)
+    if to_add:
+        services.store.log_event("symbol_added", ", ".join(to_add))
+        msg = f"✅ Added to auto-trading: {', '.join(to_add)}"
+    else:
+        msg = "ℹ️ All requested symbols already in the universe."
+    if dupes and to_add:
+        msg += f" (already present: {', '.join(dupes)})"
+    await update.effective_message.reply_text(f"{msg}\nUniverse: {', '.join(active)}")
+
+
+async def cmd_delsym(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: remove tickers from the live strategy universe."""
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+    args = [a.strip().upper() for a in context.args if a and a.strip()]
+    if not args:
+        return await update.effective_message.reply_text(
+            "Usage: /delsym <TICKER> [more tickers] — e.g. /delsym TSLA"
+        )
+    active = list(services.store.get_symbols(services.settings.symbols))
+    remaining = [s for s in active if s not in args]
+    if not remaining:
+        return await update.effective_message.reply_text(
+            "❌ Keep at least one symbol in the universe."
+        )
+    removed = [s for s in active if s in args]
+    missing = [s for s in args if s not in active]
+    services.store.set_symbols(remaining)
+    if removed:
+        services.store.log_event("symbol_removed", ", ".join(removed))
+    msg = f"🛑 Removed from auto-trading: {', '.join(removed)}" if removed else "ℹ️ None of those were in the universe."
+    if missing and removed:
+        msg += f" (not found: {', '.join(missing)})"
+    await update.effective_message.reply_text(f"{msg}\nUniverse: {', '.join(remaining)}")
+
+
+def next_summary_run(now: datetime) -> datetime:
+    """Next 16:10 America/New_York at or after `now` (post-close ping)."""
+    target = now.replace(hour=16, minute=10, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return target
+
+
+async def build_daily_summary(services: SimpleNamespace) -> str:
+    """Owner daily ping: equity, daily P&L, positions, universe, kill state."""
+    settings = services.settings
+    store = services.store
+    lines = ["📊 *Daily summary* (paper · SANDBOX)"]
+    loop = asyncio.get_running_loop()
+    try:
+        equity = await loop.run_in_executor(None, services.client.balance)
+        lines.append(f"Equity: {equity:,.2f} USD")
+        day = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+        day_start = store.day_start_equity(day)
+        if day_start is not None:
+            lines.append(f"Daily P&L: {equity - day_start:+,.2f} (start {day_start:,.2f})")
+        else:
+            lines.append("Daily P&L: no session start recorded today")
+    except Exception as exc:  # noqa: BLE001 — summary must degrade, not fail
+        lines.append(f"Equity: unavailable ({exc})")
+    try:
+        positions = await loop.run_in_executor(None, services.client.positions)
+        pos = ", ".join(f"{s}×{q:g}" for s, q in positions.items()) or "none"
+        lines.append(f"Positions: {pos}")
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"Positions: unavailable ({exc})")
+    lines.append(f"Universe: {', '.join(store.get_symbols(settings.symbols))}")
+    lines.append(f"Kill switch: {'ACTIVE 🔴 (send /resume)' if store.killed else 'off 🟢'}")
+    return "\n".join(lines)

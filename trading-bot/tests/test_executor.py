@@ -194,3 +194,65 @@ async def test_bars_failure_is_logged_not_fatal():
     assert summary["market_open"] is True
     assert any(kind == "bars_error" for _, kind, _ in store.recent_events(20))
     assert not client.placed
+
+
+# ── unlimited universe + trade pings ────────────────────────
+
+@pytest.mark.asyncio
+async def test_cycle_trades_runtime_symbol_universe():
+    """The strategy must follow /addsym overrides, not just boot settings."""
+    store = Store(":memory:")
+    store.set_symbols(["MSFT"])  # boot settings say AAPL
+    client = FakeClient(closes=BUY_SERIES, equity=10_000.0)
+    ex = _executor(_settings(), client, store)
+    summary = await ex.cycle()
+    assert summary["market_open"] is True
+    assert client.placed, "BUY signal on the active universe symbol must submit"
+    assert client.placed[0][0]["symbol"] == "MSFT"
+
+
+@pytest.mark.asyncio
+async def test_submit_pings_owner_on_success():
+    store = Store(":memory:")
+    client = FakeClient()
+    ex = _executor(_settings(), client, store)
+    pings: list[str] = []
+
+    async def notifier(text: str) -> None:
+        pings.append(text)
+
+    ex.notifier = notifier
+    result = await ex._submit("AAPL", "BUY", 3, 250.0)
+    assert result.startswith("submitted")
+    assert len(pings) == 1
+    assert "PAPER TRADE: BUY AAPL x3 @ 250.00" in pings[0]
+
+
+@pytest.mark.asyncio
+async def test_submit_never_pings_on_failure():
+    store = Store(":memory:")
+    client = FakeClient(place_status=500)
+    ex = _executor(_settings(), client, store)
+    pings: list[str] = []
+
+    async def notifier(text: str) -> None:
+        pings.append(text)
+
+    ex.notifier = notifier
+    result = await ex._submit("AAPL", "BUY", 3, 250.0)
+    assert result == "place_rejected AAPL"
+    assert pings == []
+
+
+@pytest.mark.asyncio
+async def test_notifier_failure_does_not_break_submit():
+    store = Store(":memory:")
+    client = FakeClient()
+    ex = _executor(_settings(), client, store)
+
+    async def boom(text: str) -> None:
+        raise RuntimeError("telegram down")
+
+    ex.notifier = boom
+    result = await ex._submit("AAPL", "BUY", 3, 250.0)
+    assert result.startswith("submitted")  # trading survives a failed DM

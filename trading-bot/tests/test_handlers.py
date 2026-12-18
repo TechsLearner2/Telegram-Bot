@@ -157,3 +157,111 @@ async def test_help_lists_commands_and_sandbox():
     await handlers.cmd_help(update, _context(services))
     text = await _reply_text(update)
     assert "/kill" in text and "/backtest" in text and "SANDBOX" in text
+
+
+# ── unlimited symbol universe ───────────────────────────────
+
+@pytest.mark.asyncio
+async def test_symbols_lists_active_universe():
+    services = _services()
+    services.store.set_symbols(["AAPL", "TSLA"])
+    update = _update()
+    await handlers.cmd_symbols(update, _context(services))
+    text = await _reply_text(update)
+    assert "AAPL, TSLA" in text
+    assert "/addsym" in text
+
+
+@pytest.mark.asyncio
+async def test_addsym_adds_and_normalizes():
+    services = _services()
+    update = _update()
+    await handlers.cmd_addsym(update, _context(services, ["tsla", "AMD"]))
+    text = await _reply_text(update)
+    assert "Added to auto-trading: TSLA, AMD" in text
+    assert services.store.get_symbols(services.settings.symbols) == (
+        "AAPL", "MSFT", "NVDA", "TSLA", "AMD",
+    )
+    events = [kind for _t, kind, _d in services.store.recent_events(5)]
+    assert "symbol_added" in events
+
+
+@pytest.mark.asyncio
+async def test_addsym_rejects_invalid_duplicates_and_cap():
+    services = _services()
+    update = _update()
+    await handlers.cmd_addsym(update, _context(services, ["SUPERCALIFRAGILISTIC"]))
+    assert "Not a valid ticker" in await _reply_text(update)
+
+    update = _update()
+    await handlers.cmd_addsym(update, _context(services, ["AAPL"]))
+    assert "already in the universe" in await _reply_text(update)
+
+    services.store.set_symbols([f"S{i}" for i in range(20)])
+    update = _update()
+    await handlers.cmd_addsym(update, _context(services, ["TSLA"]))
+    assert "cap is 20" in await _reply_text(update)
+
+
+@pytest.mark.asyncio
+async def test_delsym_removes_and_protects_last_symbol():
+    services = _services()
+    services.store.set_symbols(["AAPL", "TSLA"])
+    update = _update()
+    await handlers.cmd_delsym(update, _context(services, ["TSLA"]))
+    assert "Removed from auto-trading: TSLA" in await _reply_text(update)
+    assert services.store.get_symbols(services.settings.symbols) == ("AAPL",)
+
+    update = _update()
+    await handlers.cmd_delsym(update, _context(services, ["AAPL"]))
+    assert "at least one symbol" in await _reply_text(update)
+    assert services.store.get_symbols(services.settings.symbols) == ("AAPL",)
+
+
+@pytest.mark.asyncio
+async def test_symbol_commands_denied_for_non_owner():
+    services = _services()
+    for fn, args in (
+        (handlers.cmd_addsym, ["TSLA"]),
+        (handlers.cmd_delsym, ["TSLA"]),
+        (handlers.cmd_symbols, []),
+    ):
+        update = _update(uid=999)
+        await fn(update, _context(services, args))
+        assert (await _reply_text(update)) == "Not authorized."
+
+
+# ── daily summary ping ──────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_daily_summary_content():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    services = _services()
+    today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    services.store.set_day_start_equity(today, 9_900.0)
+    services.store.set_symbols(["TSLA"])
+    text = await handlers.build_daily_summary(services)
+    assert "Daily summary" in text
+    assert "10,000.00" in text          # equity
+    assert "+100.00" in text            # daily P&L
+    assert "AAPL×3" in text             # positions fixture
+    assert "Universe: TSLA" in text
+    assert "Kill switch: off" in text
+
+
+def test_next_summary_run_math():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    morning = datetime(2026, 12, 16, 9, 0, tzinfo=ny)
+    run = handlers.next_summary_run(morning)
+    assert (run.hour, run.minute) == (16, 10)
+    assert run.date() == morning.date()          # same day (before 16:10)
+
+    evening = datetime(2026, 12, 16, 17, 0, tzinfo=ny)
+    run = handlers.next_summary_run(evening)
+    assert (run.hour, run.minute) == (16, 10)
+    assert run.date() > evening.date()           # rolls to tomorrow

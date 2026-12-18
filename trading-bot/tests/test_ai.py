@@ -450,3 +450,59 @@ async def test_cmd_research_denied_for_stranger_when_lock_off():
     update = _update(uid=GUEST, text="/research q")
     await ai.cmd_research(update, _context(services, ["q"]))
     assert (await _reply_text(update)) == "Not authorized."
+
+
+# ── on-demand ticker analysis (unlimited stocks) ────────────
+
+def test_extract_tickers_variants():
+    assert ai.extract_tickers("analyze tsla for me") == ["TSLA"]          # keyword form
+    assert ai.extract_tickers("what about $NVDA?") == ["NVDA"]            # $ form
+    assert ai.extract_tickers("TSLA looks ready") == ["TSLA"]             # bare uppercase
+    assert ai.extract_tickers("check AAPL and MSFT") == ["AAPL", "MSFT"]  # keyword + bare
+    assert ai.extract_tickers("THE MARKET IS GOOD") == []                 # prose noise
+    assert ai.extract_tickers("what should I check today?") == []         # stopword AFTER keyword
+    # bare-uppercase path caps at 4 and needs length >= 3 (len-2 prose skipped)
+    assert len(ai.extract_tickers("TSLA AMD NVDA AAPL MSFT META NFLX")) == 4
+    assert ai.extract_tickers("IS IT OK") == []
+
+
+@pytest.mark.asyncio
+async def test_build_ticker_block_includes_live_signal():
+    services = _services(ai_key="sk-test")
+    block = await ai.build_ticker_block(services, "analyze TSLA")
+    assert "ON-DEMAND TICKER ANALYSIS" in block
+    assert "- TSLA:" in block
+    assert "→ " in block  # action arrow
+    # no tickers mentioned → no block at all
+    assert await ai.build_ticker_block(services, "how is my portfolio?") == ""
+
+
+@pytest.mark.asyncio
+async def test_text_message_appends_on_demand_block(monkeypatch):
+    services = _services(ai_key="sk-test")
+    captured = {}
+
+    async def fake_ask(services_arg, question, state_block, **kwargs):
+        captured["state"] = state_block
+        return "ok"
+
+    monkeypatch.setattr(ai, "ask_advisor", fake_ask)
+    update = _update(text="analyze TSLA for me")
+    await ai.text_message(update, _context(services))
+    assert "ON-DEMAND TICKER ANALYSIS" in captured["state"]
+    assert "- TSLA:" in captured["state"]
+
+
+@pytest.mark.asyncio
+async def test_text_message_without_tickers_has_no_on_demand_block(monkeypatch):
+    services = _services(ai_key="sk-test")
+    captured = {}
+
+    async def fake_ask(services_arg, question, state_block, **kwargs):
+        captured["state"] = state_block
+        return "ok"
+
+    monkeypatch.setattr(ai, "ask_advisor", fake_ask)
+    update = _update(text="how is my portfolio doing today?")
+    await ai.text_message(update, _context(services))
+    assert "ON-DEMAND TICKER ANALYSIS" not in captured["state"]

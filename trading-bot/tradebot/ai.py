@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import logging
 import time
 from datetime import datetime
@@ -179,6 +180,83 @@ def _web_search_payload() -> list[dict]:
     return [{"type": "web", "max_search_results": 4}]
 
 
+_DOLLAR_RE = re.compile(r"\$([A-Za-z]{1,6}(?:\.[A-Za-z])?)")
+_KEYWORD_RE = re.compile(
+    r"\b(?:analyze|analyse|check|look at|about|ticker|symbol|stock)\s+"
+    r"([A-Za-z]{1,6}(?:\.[A-Za-z])?)",
+    re.I,
+)
+_UPPER_RE = re.compile(r"\b([A-Z]{2,6})\b")
+_TICKER_RE = re.compile(r"^[A-Z]{1,6}(?:\.[A-Z])?$")
+_TICKER_STOPWORDS = {
+    "THE", "AND", "FOR", "YOU", "ALL", "NOT", "BUT", "THIS", "THAT", "WHAT",
+    "WHEN", "WHICH", "WHY", "HOW", "HELP", "TODAY", "TONIGHT", "TOMORROW",
+    "SHOULD", "COULD", "WOULD", "PLEASE", "STATUS", "UPDATE", "ANALYZE",
+    "CHECK", "STOCK", "TICKER", "PRICE", "SHARE", "SHARES", "MONEY", "GAINS",
+    "LOSSES", "RISKS", "READY", "AGAIN", "MORE", "BEST", "GOOD", "BAD",
+    "MARKET", "LOOK", "GOING", "SOME", "MOST", "THAN", "THEN", "OVER",
+    "INTO", "WITH", "FROM", "YOUR", "HAVE", "HERE", "WILL", "JUST",
+}
+_MAX_ON_DEMAND = 4
+
+
+def extract_tickers(text: str) -> list[str]:
+    """Tickers the user mentioned: $NVDA, 'analyze tsla', or bare UPPERCASE.
+
+    Bare uppercase words need length >= 3 so prose like "THE IS AND" never
+    triggers a data fetch; $ and keyword forms accept 1-6 char tickers.
+    """
+    out: list[str] = []
+
+    def add(raw: str, min_len: int = 1) -> None:
+        if len(out) >= _MAX_ON_DEMAND:
+            return
+        sym = raw.upper()
+        if len(sym) < min_len or sym in _TICKER_STOPWORDS or not _TICKER_RE.match(sym):
+            return
+        if sym not in out:
+            out.append(sym)
+
+    for m in _DOLLAR_RE.findall(text):
+        add(m)
+    for m in _KEYWORD_RE.findall(text):
+        add(m)
+    for m in _UPPER_RE.findall(text):
+        add(m, min_len=3)
+    return out
+
+
+async def build_ticker_block(services: SimpleNamespace, text: str) -> str:
+    """Live sandbox snapshot for every ticker mentioned in the message."""
+    tickers = extract_tickers(text)
+    if not tickers:
+        return ""
+    settings = services.settings
+    loop = asyncio.get_running_loop()
+    lines = ["ON-DEMAND TICKER ANALYSIS (mentioned in your message, SANDBOX data):"]
+    for sym in tickers:
+        try:
+            bars = await loop.run_in_executor(
+                None, lambda s=sym: services.client.bars(s, settings.timespan, settings.slow + 5)
+            )
+            closes = [float(b["close"]) for b in bars]
+            if len(closes) < settings.slow + 1:
+                lines.append(
+                    f"- {sym}: not enough data ({len(closes)} bars < {settings.slow + 1})"
+                )
+                continue
+            sig = generate_signal(closes, settings.fast, settings.slow)
+            change = (closes[-1] / closes[0] - 1.0) * 100.0
+            lines.append(
+                f"- {sym}: last {_fmt(closes[-1])} ({change:+.1f}% over {len(closes)} bars) "
+                f"→ {sig.action} (SMA{settings.fast}={_fmt(sig.fast_sma)}, "
+                f"SMA{settings.slow}={_fmt(sig.slow_sma)})"
+            )
+        except Exception as exc:  # noqa: BLE001 — one bad ticker must not block the answer
+            lines.append(f"- {sym}: no data ({exc})")
+    return "\n".join(lines)
+
+
 async def ask_advisor(
     services: SimpleNamespace,
     question: str,
@@ -303,6 +381,9 @@ async def cmd_research(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         state_block = await asyncio.wait_for(
             build_state_block(services), timeout=STATE_TIMEOUT_SECONDS
         )
+        extra = await build_ticker_block(services, query)
+        if extra:
+            state_block = state_block + "\n" + extra
         answer = await researcher(services, query, state_block)
     except (asyncio.TimeoutError, TimeoutError):
         logger.warning("research state gathering timed out after %.0fs", STATE_TIMEOUT_SECONDS)
@@ -369,6 +450,9 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         state_block = await asyncio.wait_for(
             build_state_block(services), timeout=STATE_TIMEOUT_SECONDS
         )
+        extra = await build_ticker_block(services, text)
+        if extra:
+            state_block = state_block + "\n" + extra
         answer = await ask_advisor(services, text, state_block)
     except (asyncio.TimeoutError, TimeoutError):
         logger.warning("AI state gathering timed out after %.0fs", STATE_TIMEOUT_SECONDS)

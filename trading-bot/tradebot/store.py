@@ -156,6 +156,21 @@ class Store:
         else:
             self.clear_state("kill")
 
+    def get_symbols(self, default: tuple[str, ...]) -> tuple[str, ...]:
+        """Active strategy universe: runtime override (/addsym) or boot default."""
+        raw = self.get_state("strategy_symbols")
+        if not raw:
+            return tuple(default)
+        seen: list[str] = []
+        for part in raw.split(","):
+            sym = part.strip().upper()
+            if sym and sym not in seen:
+                seen.append(sym)
+        return tuple(seen) or tuple(default)
+
+    def set_symbols(self, symbols) -> None:
+        self.set_state("strategy_symbols", ",".join(str(s).upper() for s in symbols))
+
     def day_start_equity(self, day: str) -> float | None:
         raw = self.get_state(f"day_start_equity:{day}")
         try:

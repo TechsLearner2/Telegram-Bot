@@ -5,8 +5,10 @@ import asyncio
 import logging
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 # Allow `python main.py` from the trading-bot directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -25,6 +27,7 @@ logging.basicConfig(
     format="%(asctime)s %(name)s %(levelname)s %(message)s",
 )
 log = logging.getLogger("tradebot")
+NEW_YORK = ZoneInfo("America/New_York")
 
 
 def main() -> int:
@@ -78,6 +81,12 @@ def main() -> int:
     application.bot_data["services"] = SimpleNamespace(
         settings=settings, client=client, store=store, executor=executor
     )
+    # Trade pings: executor DMs the owner on every submitted paper order.
+    if settings.owner_id > 0:
+        async def _ping(text: str) -> None:
+            await application.bot.send_message(chat_id=settings.owner_id, text=text)
+
+        executor.notifier = _ping
     # Zero-trust passcode gate (runs BEFORE all commands and messages).
     application.add_handler(TypeHandler(Update, auth.gate), group=-1)
 
@@ -90,6 +99,9 @@ def main() -> int:
         ("kill", handlers.cmd_kill),
         ("resume", handlers.cmd_resume),
         ("backtest", handlers.cmd_backtest),
+        ("symbols", handlers.cmd_symbols),
+        ("addsym", handlers.cmd_addsym),
+        ("delsym", handlers.cmd_delsym),
         ("research", ai.cmd_research),
         ("lockstatus", auth.lock_status),
         ("setpasscode", auth.set_passcode),
@@ -116,6 +128,27 @@ def main() -> int:
     return 0
 
 
+async def _daily_summary_loop(application, settings, store: Store) -> None:
+    """Ping the owner with equity/P&L every day at 16:10 New York (post-close)."""
+    while True:
+        now = datetime.now(NEW_YORK)
+        target = handlers.next_summary_run(now)
+        await asyncio.sleep((target - now).total_seconds())
+        if settings.owner_id <= 0:
+            continue
+        try:
+            services = application.bot_data.get("services")
+            if services is None:
+                continue
+            text = await handlers.build_daily_summary(services)
+            await application.bot.send_message(chat_id=settings.owner_id, text=text)
+            store.log_event("daily_summary", "post-close ping sent")
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — a failed ping must not kill the bot
+            log.warning("daily summary ping failed", exc_info=True)
+
+
 def _make_post_init(executor: TradingExecutor, settings, store: Store):
     async def post_init(application) -> None:
         # Plain asyncio task (kept in bot_data): Application.create_task in
@@ -123,6 +156,10 @@ def _make_post_init(executor: TradingExecutor, settings, store: Store):
         # explicit await in post_shutdown for a clean exit.
         task = asyncio.create_task(executor.run())
         application.bot_data["_executor_task"] = task
+        summary_task = asyncio.create_task(
+            _daily_summary_loop(application, settings, store)
+        )
+        application.bot_data["_summary_task"] = summary_task
         if store.killed:
             state = "Trading is HALTED — send /resume to arm."
         else:
@@ -150,6 +187,13 @@ def _make_post_shutdown(store: Store):
                 await asyncio.wait_for(task, timeout=5)
             except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
                 task.cancel()
+        summary_task = application.bot_data.get("_summary_task")
+        if summary_task is not None:
+            summary_task.cancel()
+            try:
+                await asyncio.wait_for(summary_task, timeout=3)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         store.log_event("shutdown", "bot shutting down")
         store.close()
 
