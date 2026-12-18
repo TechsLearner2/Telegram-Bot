@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from telegram import Update
 from telegram.ext import ContextTypes
 
+from . import auth
 from .backtest import run_backtest
 from .executor import is_market_hours
 
@@ -23,10 +24,18 @@ HELP_TEXT = (
     "/positions — open sandbox positions\n"
     "/log [n] — last n state changes (default 10)\n"
     "/backtest AAPL [fast] [slow] — SMA cross backtest with fees\n"
-    "/ai <question> — ask the AI advisor about live sandbox state (advisory only)\n"
-    "/kill — halt trading + cancel open orders\n"
-    "/resume — clear the kill switch\n"
+    "/kill — halt trading + cancel open orders (owner)\n"
+    "/resume — clear the kill switch (owner)\n"
     "/help — this message\n"
+    "\n"
+    "*AI advisor*\n"
+    "💬 Just send me a message — I answer from live sandbox state + a trained "
+    "trading knowledge base. Advisory only; the AI never places orders.\n"
+    "\n"
+    "*Security (owner)*\n"
+    "/lockstatus — passcode & breach status\n"
+    "/setpasscode <code|off> · /allow <id> · /revoke <id>\n"
+    "/ban <id> · /unban <id> · /breaches\n"
     "\n"
     "_Every order is previewed before it is placed. This bot cannot reach "
     "production Webull endpoints — sandbox hosts only._"
@@ -38,8 +47,15 @@ def _services(context: ContextTypes.DEFAULT_TYPE) -> SimpleNamespace:
 
 
 def _authorized(update: Update, services: SimpleNamespace) -> bool:
+    """Privileged actions (kill/resume/...) — owner only, always."""
     user = update.effective_user
     return bool(user and user.id == services.settings.owner_id)
+
+
+def _can_read(update: Update, services: SimpleNamespace) -> bool:
+    """Read surface: owner, or an unlocked guest when the passcode lock is on."""
+    user = update.effective_user
+    return bool(user and auth.can_access(services, user.id))
 
 
 async def _deny(update: Update) -> None:
@@ -49,7 +65,7 @@ async def _deny(update: Update) -> None:
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = _services(context)
-    if not _authorized(update, services):
+    if not _can_read(update, services):
         return await _deny(update)
     await update.effective_message.reply_text(HELP_TEXT, parse_mode="Markdown")
 
@@ -60,7 +76,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = _services(context)
-    if not _authorized(update, services):
+    if not _can_read(update, services):
         return await _deny(update)
     settings = services.settings
     store = services.store
@@ -100,7 +116,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = _services(context)
-    if not _authorized(update, services):
+    if not _can_read(update, services):
         return await _deny(update)
     try:
         positions = await asyncio.get_running_loop().run_in_executor(None, services.client.positions)
@@ -114,7 +130,7 @@ async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def cmd_log(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = _services(context)
-    if not _authorized(update, services):
+    if not _can_read(update, services):
         return await _deny(update)
     try:
         limit = int(context.args[0]) if context.args else 10
@@ -173,7 +189,7 @@ async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def cmd_backtest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     services = _services(context)
-    if not _authorized(update, services):
+    if not _can_read(update, services):
         return await _deny(update)
     settings = services.settings
     if not context.args:
