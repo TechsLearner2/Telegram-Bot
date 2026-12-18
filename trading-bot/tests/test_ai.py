@@ -281,3 +281,49 @@ async def test_hung_state_gathering_times_out_with_visible_reply(monkeypatch):
     await ai.cmd_ai(update, _context(services, ["question"]))
     text = await _reply_text(update)
     assert "timed out" in text
+
+
+@pytest.mark.asyncio
+async def test_ask_advisor_retries_once_on_empty_content():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+            )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "Recovered answer"}, "finish_reason": "stop"}]}
+        )
+
+    services = _services(ai_key="sk-test")
+    answer = await ai.ask_advisor(
+        services, "q", "state", transport=httpx.MockTransport(handler)
+    )
+    assert answer == "Recovered answer"
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_ask_advisor_raises_descriptive_error_when_always_empty():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        body = json.loads(request.content)
+        assert body["max_tokens"] >= 1600  # budget must survive reasoning models
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": None}, "finish_reason": "length"}]}
+        )
+
+    services = _services(ai_key="sk-test", ai_model="some/free-model")
+    with pytest.raises(RuntimeError) as excinfo:
+        await ai.ask_advisor(
+            services, "q", "state", transport=httpx.MockTransport(handler)
+        )
+    message = str(excinfo.value)
+    assert "no text" in message
+    assert "finish_reason=length" in message
+    assert "AI_MODEL" in message
+    assert len(calls) == 2  # exactly one retry, then give up
