@@ -15,6 +15,7 @@ Configuration (all optional — unconfigured simply disables /ai):
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import datetime
 from types import SimpleNamespace
@@ -154,7 +155,14 @@ async def ask_advisor(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> str:
-    """One chat-completions call. Read-only: posts state + question, returns text."""
+    """One chat-completions call, with a single retry on empty content.
+
+    Read-only: posts state + question, returns the model's text. Empty
+    content is a real OpenRouter failure mode — the free auto-router can pick
+    a reasoning model that spends the whole token budget on hidden reasoning
+    and returns nothing — so we retry once, log the payload shape (never the
+    key), and if still empty raise a message that names the fix.
+    """
     settings = services.settings
     payload = {
         "model": settings.ai_model,
@@ -162,7 +170,7 @@ async def ask_advisor(
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": f"{state_block}\n\nOWNER QUESTION: {question}"},
         ],
-        "max_tokens": 700,
+        "max_tokens": 1600,
         "temperature": 0.3,
     }
     url = settings.ai_base_url.rstrip("/") + "/chat/completions"
@@ -170,17 +178,31 @@ async def ask_advisor(
         "Authorization": f"Bearer {settings.ai_key}",
         "Content-Type": "application/json",
     }
+    finish = "unknown"
     async with httpx.AsyncClient(timeout=45.0, transport=transport) as client:
-        response = await client.post(url, json=payload, headers=headers)
-        response.raise_for_status()
-        data = response.json()
-    try:
-        answer = (data["choices"][0]["message"]["content"] or "").strip()
-    except (KeyError, IndexError, TypeError) as exc:
-        raise RuntimeError("provider returned an unexpected payload shape") from exc
-    if not answer:
-        raise RuntimeError("provider returned an empty answer")
-    return answer
+        for attempt in range(2):
+            response = await client.post(url, json=payload, headers=headers)
+            response.raise_for_status()
+            data = response.json()
+            try:
+                choice = data["choices"][0]
+                answer = (choice["message"].get("content") or "").strip()
+            except (KeyError, IndexError, TypeError, AttributeError) as exc:
+                raise RuntimeError("provider returned an unexpected payload shape") from exc
+            if answer:
+                return answer
+            finish = choice.get("finish_reason") or "unknown"
+            logger.warning(
+                "/ai empty content from %s (attempt %d, finish_reason=%s): %s",
+                settings.ai_model,
+                attempt + 1,
+                finish,
+                json.dumps(data, ensure_ascii=False)[:400],
+            )
+    raise RuntimeError(
+        f"the model returned no text (finish_reason={finish}) — ask again, or set "
+        "AI_MODEL to a concrete model such as openai/gpt-4o-mini instead of openrouter/free"
+    )
 
 
 async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -85,7 +85,7 @@ Configure it with three env vars (see `.env.example`):
 |---|---|---|
 | `AI_KEY` | *(empty = disabled)* | API key; without it `/ai` replies "not configured" and boot is unaffected |
 | `AI_BASE_URL` | `https://openrouter.ai/api/v1` | any OpenRouter-compatible endpoint |
-| `AI_MODEL` | `openrouter/free` | model id at that endpoint |
+| `AI_MODEL` | `openrouter/free` | model id — prefer a concrete one (e.g. `openai/gpt-4o-mini`); the free auto-router can return empty answers |
 
 **Advisory only, by construction:** the advisor module has no import of — and
 no reference to — order placement, cancellation, or the kill switch. It reads
