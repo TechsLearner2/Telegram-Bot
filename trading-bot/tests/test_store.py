@@ -72,3 +72,15 @@ def test_state_overwrite():
     store.clear_state("k")
     assert store.get_state("k") is None
     store.close()
+
+
+def test_symbol_universe_default_override_and_reset():
+    store = Store(":memory:")
+    # no override → boot default passes through
+    assert store.get_symbols(("AAPL", "MSFT")) == ("AAPL", "MSFT")
+    # runtime override: normalized + deduped on read
+    store.set_symbols(["tsla", "AMD", "TSLA"])
+    assert store.get_symbols(("AAPL",)) == ("TSLA", "AMD")
+    # empty override → back to default (never an empty universe)
+    store.set_symbols([])
+    assert store.get_symbols(("AAPL",)) == ("AAPL",)

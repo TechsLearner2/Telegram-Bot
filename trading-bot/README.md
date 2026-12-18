@@ -68,6 +68,9 @@ SQLite (events, orders, kill flag, day-start equity)
 | `/positions` | Open sandbox positions |
 | `/log [n]` | Last *n* state changes (default 10) |
 | `/backtest AAPL [fast] [low]` | SMA cross backtest with fees/slippage |
+| `/symbols` | active auto-trading universe |
+| `/addsym TSLA [AMD …]` | trade **any** stock (owner; same risk caps, max 20) |
+| `/delsym TSLA` | stop auto-trading a symbol (owner) |
 | *(any message)* | AI advisor replies with **live-state analysis** + trained knowledge — advisory only, never executes |
 | `/research <question>` | **Live web research** (OpenRouter web-search plugin) + sandbox state — needs `AI_WEB_SEARCH=1` |
 | `/kill` | Halt trading **and cancel open orders** |
@@ -92,6 +95,20 @@ Configure it with three env vars (see `.env.example`):
 | `AI_BASE_URL` | `https://openrouter.ai/api/v1` | any OpenRouter-compatible endpoint |
 | `AI_MODEL` | `openrouter/free` | model id — prefer a concrete one (e.g. `openai/gpt-4o-mini`); the free auto-router can return empty answers |
 | `AI_WEB_SEARCH` | `0` | `1` = web-search plugin for `/research` (and plain answers) |
+
+### Unlimited universe + AI on any ticker + pings
+
+- **Auto-trading universe is runtime-editable** — `/addsym`/`/delsym` change
+  what the strategy trades *live* (no redeploy); boot default stays
+  `STRATEGY_SYMBOLS`. Risk caps ($1,000/trade, 3 positions, $200/day) apply
+  unchanged to every symbol.
+- **The AI analyzes any ticker you mention** — write `$NVDA`, "analyze TSLA",
+  or any uppercase ticker and the bot fetches that stock's live sandbox bars
+  and SMA signals and folds them into the answer (up to 4 per message).
+- **Pings (DMs to the owner):**
+  - 🔔 every **submitted paper order** — `PAPER TRADE: BUY AAPL x3 @ 250.10`
+  - 📊 **daily summary at 16:10 New York** (after the US close) — equity,
+    daily P&L, positions, universe, kill-switch state
 
 **Research (`/research`)** — same pattern as ADHITHIYA's `/research`: queries
 go through OpenRouter's **web-search plugin** (`plugins:[{type:"web"}]`) so

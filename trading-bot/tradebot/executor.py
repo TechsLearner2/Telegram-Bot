@@ -45,6 +45,9 @@ class TradingExecutor:
         self.store = store
         self._now = now_fn or (lambda: datetime.now(NEW_YORK))
         self._stop = asyncio.Event()
+        # Set by main() after the application exists: async (text) -> None.
+        # Called on every successfully submitted paper order (owner DM ping).
+        self.notifier = None
 
     def stop(self) -> None:
         self._stop.set()
@@ -95,7 +98,8 @@ class TradingExecutor:
         }
         positions = await loop.run_in_executor(None, self.client.positions)
 
-        for symbol in settings.symbols:
+        # Universe is runtime-editable (/addsym · /delsym) — read it every cycle.
+        for symbol in self.store.get_symbols(settings.symbols):
             try:
                 bars = await loop.run_in_executor(
                     None, lambda s=symbol: self.client.bars(s, settings.timespan, settings.slow + 5)
@@ -167,4 +171,17 @@ class TradingExecutor:
         self.store.log_order(client_order_id, symbol, side, qty, price, status, str(place_body)[:300])
         self.store.log_event("order_submitted" if place_ok else "place_rejected",
                              f"{side} {symbol} x{qty} @ {price:.2f} ({client_order_id[:8]})")
+        if place_ok:
+            await self._notify(
+                f"🔔 PAPER TRADE: {side} {symbol} x{qty} @ {price:,.2f} — submitted"
+            )
         return f"{status} {symbol}"
+
+    async def _notify(self, text: str) -> None:
+        """Owner DM ping (trade executed). A failed DM must never break trading."""
+        if self.notifier is None:
+            return
+        try:
+            await self.notifier(text)
+        except Exception:  # noqa: BLE001
+            logger.warning("trade ping failed", exc_info=True)
