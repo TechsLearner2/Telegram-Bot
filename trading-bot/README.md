@@ -68,22 +68,26 @@ SQLite (events, orders, kill flag, day-start equity)
 | `/positions` | Open sandbox positions |
 | `/log [n]` | Last *n* state changes (default 10) |
 | `/backtest AAPL [fast] [low]` | SMA cross backtest with fees/slippage |
-| `/ai <question>` | AI advisor over **live sandbox state** — advisory only, never executes |
+| *(any message)* | AI advisor replies with **live-state analysis** + trained knowledge — advisory only, never executes |
 | `/kill` | Halt trading **and cancel open orders** |
 | `/resume` | Clear the kill switch |
 
 Only `TRADE_OWNER_ID` is obeyed; everyone else gets "Not authorized."
 
-### `/ai` advisor (optional)
+### AI advisor — plain messages (no command)
 
-`/ai <question>` sends your question **plus a live snapshot** — equity, daily
-P&L, positions, current SMA signals per symbol, kill-switch state and the
-recent event log — to an OpenRouter-compatible model and relays the answer.
+Just **send the bot a message**: it answers with a live snapshot (equity,
+daily P&L, positions, current SMA signals per symbol, kill-switch state,
+recent event log) **plus a trained trading knowledge base**
+(`TRADING_BRAIN.md` — market structure, TA, strategy mechanics, risk
+management, backtest literacy, behavioral finance) to an OpenRouter-
+compatible model. Replies are cooldown-limited (`AI_COOLDOWN_SECONDS`,
+default 5 s) and audit-logged.
 Configure it with three env vars (see `.env.example`):
 
 | Var | Default | Purpose |
 |---|---|---|
-| `AI_KEY` | *(empty = disabled)* | API key; without it `/ai` replies "not configured" and boot is unaffected |
+| `AI_KEY` | *(empty = disabled)* | API key; without it plain messages reply "not configured" and boot is unaffected |
 | `AI_BASE_URL` | `https://openrouter.ai/api/v1` | any OpenRouter-compatible endpoint |
 | `AI_MODEL` | `openrouter/free` | model id — prefer a concrete one (e.g. `openai/gpt-4o-mini`); the free auto-router can return empty answers |
 
@@ -91,6 +95,22 @@ Configure it with three env vars (see `.env.example`):
 no reference to — order placement, cancellation, or the kill switch. It reads
 state and returns text; execution stays exclusively with the strategy loop and
 the explicit `/kill` / `/resume` commands.
+
+### Security — ADHITHIYA-style passcode lock (optional)
+
+Same zero-trust system as ADHITHIYA, scoped to this bot:
+
+| Piece | Behavior |
+|---|---|
+| `BOT_PASSCODE` unset | lock OFF → owner-only (previous behavior) |
+| `BOT_PASSCODE` set | strangers must send the passcode (or `/unlock <code>`) for **read** access: help/status/positions/log/backtest + AI chat |
+| Privileged | `/kill`, `/resume`, `/setpasscode`, `/allow`, `/revoke`, `/ban`, `/unban` — **owner only, always** |
+| Brute force | `PASSCODE_MAX_ATTEMPTS` (5) → `PASSCODE_LOCKOUT_SECONDS` (900 s) lockout |
+| Breaches | every probe, wrong code and unlock is logged (`/breaches`) and the owner gets a throttled alert DM |
+| Bans | `/ban <id>` blocks permanently even with the lock off |
+
+Commands: `/lockstatus` · `/setpasscode <code|off>` · `/allow` · `/revoke` ·
+`/ban` · `/unban` · `/breaches` · `/unlock` (aliases `/pass` `/passcode` `/login`).
 
 ## Known limitations (v1, by design)
 

@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dotenv import load_dotenv  # noqa: E402
 
-from tradebot import ai, handlers  # noqa: E402
+from tradebot import ai, auth, handlers  # noqa: E402
 from tradebot.config import load_settings  # noqa: E402
 from tradebot.executor import TradingExecutor  # noqa: E402
 from tradebot.health import start_health_server  # noqa: E402
@@ -59,7 +59,14 @@ def main() -> int:
         ),
     )
 
-    from telegram.ext import ApplicationBuilder, CommandHandler
+    from telegram import Update
+    from telegram.ext import (
+        ApplicationBuilder,
+        CommandHandler,
+        MessageHandler,
+        TypeHandler,
+        filters,
+    )
 
     application = (
         ApplicationBuilder()
@@ -71,6 +78,9 @@ def main() -> int:
     application.bot_data["services"] = SimpleNamespace(
         settings=settings, client=client, store=store, executor=executor
     )
+    # Zero-trust passcode gate (runs BEFORE all commands and messages).
+    application.add_handler(TypeHandler(Update, auth.gate), group=-1)
+
     for name, fn in (
         ("start", handlers.cmd_start),
         ("help", handlers.cmd_help),
@@ -80,9 +90,20 @@ def main() -> int:
         ("kill", handlers.cmd_kill),
         ("resume", handlers.cmd_resume),
         ("backtest", handlers.cmd_backtest),
-        ("ai", ai.cmd_ai),
+        ("lockstatus", auth.lock_status),
+        ("setpasscode", auth.set_passcode),
+        ("allow", auth.allow_command),
+        ("revoke", auth.revoke_command),
+        ("ban", auth.ban_command),
+        ("unban", auth.unban_command),
+        ("breaches", auth.breaches_command),
     ):
         application.add_handler(CommandHandler(name, fn))
+    application.add_handler(
+        CommandHandler(["unlock", "pass", "passcode", "login"], auth.unlock_command)
+    )
+    # Plain messages → the AI advisor (no /ai command).
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ai.text_message))
 
     log.info(
         "starting paper-trading bot (SANDBOX %s → %s, symbols=%s)",

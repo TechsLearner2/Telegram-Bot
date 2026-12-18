@@ -33,6 +33,33 @@ CREATE TABLE IF NOT EXISTS state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS authorized_users (
+    user_id INTEGER PRIMARY KEY,
+    passcode_hash TEXT NOT NULL,
+    is_owner INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS banned_users (
+    user_id INTEGER PRIMARY KEY,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auth_attempts (
+    user_id INTEGER PRIMARY KEY,
+    fail_count INTEGER NOT NULL DEFAULT 0,
+    first_fail_at INTEGER NOT NULL DEFAULT 0,
+    locked_until INTEGER NOT NULL DEFAULT 0,
+    last_alert_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS breach_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    username TEXT,
+    first_name TEXT,
+    event TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
 """
 
 
@@ -138,6 +165,150 @@ class Store:
 
     def set_day_start_equity(self, day: str, equity: float) -> None:
         self.set_state(f"day_start_equity:{day}", f"{equity:.4f}")
+
+    # ── passcode lock, bans & breach logs (ADHITHIYA security port) ──
+    def is_banned(self, user_id: int) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM banned_users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        return row is not None
+
+    def ban_user(self, user_id: int, reason: str = "") -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO banned_users (user_id, reason, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET reason = excluded.reason",
+                (user_id, reason, int(time.time())),
+            )
+            self._conn.execute("DELETE FROM authorized_users WHERE user_id = ?", (user_id,))
+
+    def unban_user(self, user_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM banned_users WHERE user_id = ?", (user_id,))
+            self._conn.execute("DELETE FROM auth_attempts WHERE user_id = ?", (user_id,))
+            return (cur.rowcount or 0) > 0
+
+    def is_user_authorized(self, user_id: int, passcode_hash: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT passcode_hash, is_owner FROM authorized_users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if not row:
+            return False
+        return bool(row["is_owner"]) or row["passcode_hash"] == passcode_hash
+
+    def authorize_user(self, user_id: int, passcode_hash: str, is_owner: bool = False) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO authorized_users (user_id, passcode_hash, is_owner, created_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+                "passcode_hash = excluded.passcode_hash, "
+                "is_owner = CASE WHEN authorized_users.is_owner = 1 THEN 1 ELSE excluded.is_owner END",
+                (user_id, passcode_hash, 1 if is_owner else 0, int(time.time())),
+            )
+            self._conn.execute("DELETE FROM auth_attempts WHERE user_id = ?", (user_id,))
+
+    def revoke_user(self, user_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM authorized_users WHERE user_id = ?", (user_id,)
+            )
+            return (cur.rowcount or 0) > 0
+
+    def list_authorized_users(self, passcode_hash: str) -> list:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT user_id, is_owner, created_at FROM authorized_users "
+                "WHERE is_owner = 1 OR passcode_hash = ? "
+                "ORDER BY is_owner DESC, created_at ASC",
+                (passcode_hash,),
+            ).fetchall()
+
+    def list_banned_users(self) -> list:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT user_id, reason, created_at FROM banned_users "
+                "ORDER BY created_at DESC"
+            ).fetchall()
+
+    def get_lockout_remaining(self, user_id: int) -> int:
+        now = int(time.time())
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT locked_until FROM auth_attempts WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        if not row:
+            return 0
+        return max(0, int(row["locked_until"]) - now)
+
+    def record_failed_attempt(
+        self, user_id: int, max_attempts: int, lockout_seconds: int
+    ) -> tuple[int, int]:
+        """Increment failed passcode count; return (fail_count, locked_seconds_if_triggered)."""
+        now = int(time.time())
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT fail_count, first_fail_at, locked_until FROM auth_attempts WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if not row or (now - int(row["first_fail_at"]) > lockout_seconds):
+                fail_count, first_fail = 1, now
+            else:
+                fail_count, first_fail = int(row["fail_count"]) + 1, int(row["first_fail_at"])
+            locked_until = int(row["locked_until"]) if row else 0
+            triggered = 0
+            if fail_count >= max_attempts:
+                locked_until = now + lockout_seconds
+                triggered = lockout_seconds
+            self._conn.execute(
+                "INSERT INTO auth_attempts (user_id, fail_count, first_fail_at, locked_until, last_alert_at) "
+                "VALUES (?, ?, ?, ?, COALESCE((SELECT last_alert_at FROM auth_attempts WHERE user_id = ?), 0)) "
+                "ON CONFLICT(user_id) DO UPDATE SET fail_count = excluded.fail_count, "
+                "first_fail_at = excluded.first_fail_at, locked_until = excluded.locked_until",
+                (user_id, fail_count, first_fail, locked_until, user_id),
+            )
+        return fail_count, triggered
+
+    def should_send_alert(self, user_id: int, cooldown_seconds: int = 300) -> bool:
+        """Throttle repeated owner alerts while a user is already banned/locked out."""
+        now = int(time.time())
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT last_alert_at FROM auth_attempts WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            last = int(row["last_alert_at"]) if row else 0
+            if now - last < cooldown_seconds:
+                return False
+            self._conn.execute(
+                "INSERT INTO auth_attempts (user_id, fail_count, first_fail_at, locked_until, last_alert_at) "
+                "VALUES (?, 0, 0, 0, ?) ON CONFLICT(user_id) DO UPDATE SET last_alert_at = excluded.last_alert_at",
+                (user_id, now),
+            )
+            return True
+
+    def log_breach(
+        self,
+        user_id: int,
+        username: str | None,
+        first_name: str | None,
+        event: str,
+        detail: str,
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO breach_logs (user_id, username, first_name, event, detail, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (user_id, username, first_name, event, detail[:500], int(time.time())),
+            )
+
+    def recent_breaches(self, limit: int = 10) -> list:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM breach_logs ORDER BY id DESC LIMIT ?",
+                (max(1, min(limit, 200)),),
+            ).fetchall()
 
     def close(self) -> None:
         with self._lock:

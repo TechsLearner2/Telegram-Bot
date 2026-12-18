@@ -17,16 +17,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
+
+from . import auth
 
 import httpx
 from telegram import Update
 from telegram.ext import ContextTypes
 
 from .executor import is_market_hours
-from .handlers import _authorized, _deny, _services
+from .handlers import _services
 from .strategy import generate_signal
 
 logger = logging.getLogger("tradebot.ai")
@@ -57,13 +61,6 @@ NOT_CONFIGURED = (
     "`AI_MODEL`) in the trading-bot environment, then redeploy. Everything else "
     "works without it."
 )
-
-USAGE = (
-    "Usage: /ai <question>\n"
-    "Example: /ai is my NVDA position at risk given the current SMA signal?\n"
-    "_Advisory only — the AI never places orders._"
-)
-
 
 def _fmt(value: float | None, digits: int = 2) -> str:
     return f"{value:,.{digits}f}" if value is not None else "n/a"
@@ -148,6 +145,30 @@ async def build_state_block(services: SimpleNamespace) -> str:
     return "\n".join(lines)
 
 
+_BRAIN_PATH = Path(__file__).resolve().parents[1] / "TRADING_BRAIN.md"
+_BRAIN_CAP = 14_000
+_brain_cache: str | None = None
+
+
+def trading_brain() -> str:
+    """Curated trading knowledge loaded from TRADING_BRAIN.md (bounded, cached)."""
+    global _brain_cache
+    if _brain_cache is None:
+        try:
+            _brain_cache = _BRAIN_PATH.read_text(encoding="utf-8")[:_BRAIN_CAP]
+        except OSError:
+            _brain_cache = ""
+    return _brain_cache
+
+
+def system_prompt() -> str:
+    """Hard rules + the trading knowledge base (ADHITHIYA BRAIN.md pattern)."""
+    brain = trading_brain()
+    if not brain:
+        return SYSTEM_PROMPT
+    return SYSTEM_PROMPT + "\n\n=== TRADING KNOWLEDGE BASE (study material) ===\n" + brain
+
+
 async def ask_advisor(
     services: SimpleNamespace,
     question: str,
@@ -167,7 +188,7 @@ async def ask_advisor(
     payload = {
         "model": settings.ai_model,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt()},
             {"role": "user", "content": f"{state_block}\n\nOWNER QUESTION: {question}"},
         ],
         "max_tokens": 1600,
@@ -205,24 +226,42 @@ async def ask_advisor(
     )
 
 
-async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner-only advisor. Never touches orders, cancels, or the kill switch."""
+async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Plain-text entry point: the advisor replies to messages (no /ai command).
+
+    Owner or unlocked guest only; cooldown-limited; read-only — never touches
+    orders, cancels, or the kill switch.
+    """
     services = _services(context)
-    if not _authorized(update, services):
-        return await _deny(update)
-
-    question = " ".join(context.args or []).strip()
-    if not question:
-        return await update.effective_message.reply_text(USAGE, parse_mode="Markdown")
-
-    if not services.settings.ai_key:
-        return await update.effective_message.reply_text(NOT_CONFIGURED, parse_mode="Markdown")
-
+    user = update.effective_user
     message = update.effective_message
+    if user is None or message is None:
+        return
+    if not auth.can_access(services, user.id):
+        return await message.reply_text("Not authorized.")
+
+    text = (message.text or "").strip()
+    if not text:
+        return
+    if not services.settings.ai_key:
+        return await message.reply_text(NOT_CONFIGURED, parse_mode="Markdown")
+
+    cooldown = services.settings.ai_cooldown_seconds
+    if cooldown > 0:
+        calls = getattr(services, "_ai_last_calls", None)
+        if calls is None:
+            calls = {}
+            services._ai_last_calls = calls
+        now = time.monotonic()
+        if now - calls.get(user.id, 0.0) < cooldown:
+            logger.info("AI cooldown active for user %s", user.id)
+            return
+        calls[user.id] = now
+
     try:
-        services.store.log_event("ai", f"q: {question[:120]}")
+        services.store.log_event("ai", f"q: {text[:120]}")
     except Exception:  # noqa: BLE001 — audit trail must not block the reply
-        logger.warning("could not audit-log /ai question", exc_info=True)
+        logger.warning("could not audit-log AI question", exc_info=True)
 
     try:
         await message.chat.send_action("typing")
@@ -233,21 +272,21 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         state_block = await asyncio.wait_for(
             build_state_block(services), timeout=STATE_TIMEOUT_SECONDS
         )
-        answer = await ask_advisor(services, question, state_block)
+        answer = await ask_advisor(services, text, state_block)
     except (asyncio.TimeoutError, TimeoutError):
-        logger.warning("/ai state gathering timed out after %.0fs", STATE_TIMEOUT_SECONDS)
+        logger.warning("AI state gathering timed out after %.0fs", STATE_TIMEOUT_SECONDS)
         return await message.reply_text(
             "🤖 AI request timed out while gathering live state — the sandbox API "
             "may be slow; try again in a moment."
         )
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
-        logger.warning("/ai provider HTTP %s", status)
+        logger.warning("AI provider HTTP %s", status)
         return await message.reply_text(
             f"🤖 AI request failed (HTTP {status}) — check AI_KEY / AI_BASE_URL / AI_MODEL."
         )
     except Exception as exc:  # noqa: BLE001 — one failed question must not crash the bot
-        logger.exception("/ai request failed")
+        logger.exception("AI request failed")
         return await message.reply_text(f"🤖 AI request failed: {str(exc)[:300]}")
 
     if len(answer) > 4000:
