@@ -89,3 +89,12 @@ def test_risk_pack_env_defaults():
 def test_max_universe_env():
     assert load_settings(_env()).max_universe == 20
     assert load_settings(_env(MAX_UNIVERSE="50")).max_universe == 50
+
+
+def test_render_sync_env_parsing():
+    settings = load_settings(_env(RENDER_API_KEY="rk-1", RENDER_SERVICE_ID="svc-9"))
+    assert settings.render_api_key == "rk-1"
+    assert settings.render_service_id == "svc-9"
+    defaults = load_settings(_env())
+    assert defaults.render_api_key == ""
+    assert defaults.render_service_id == ""
