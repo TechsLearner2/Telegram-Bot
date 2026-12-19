@@ -68,3 +68,19 @@ def test_symbols_normalized_and_deduped():
 def test_risk_limits_must_be_positive():
     with pytest.raises(ValueError, match="risk limits"):
         load_settings(_env(RISK_DAILY_MAX_LOSS="0"))
+
+
+def test_risk_pack_env_values():
+    settings = load_settings(
+        _env(RISK_PER_TRADE_PCT="1.5", DAILY_LOSS_PCT="2", STOP_LOSS_PCT="3.5")
+    )
+    assert settings.risk_per_trade_pct == 1.5
+    assert settings.daily_loss_pct == 2.0
+    assert settings.stop_loss_pct == 3.5
+
+
+def test_risk_pack_env_defaults():
+    settings = load_settings(_env())
+    assert settings.risk_per_trade_pct == 0.0   # fixed-$ mode by default
+    assert settings.daily_loss_pct == 0.0
+    assert settings.stop_loss_pct == 2.0        # stop-loss ON by default

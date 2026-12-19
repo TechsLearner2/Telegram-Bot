@@ -15,6 +15,50 @@ from .config import Settings
 
 
 @dataclass(frozen=True)
+class RiskCaps:
+    """Effective caps for one cycle: fixed-$ OR equity-relative modes."""
+
+    per_trade_notional: float
+    daily_max_loss: float
+    stop_loss_pct: float
+    trade_pct: float   # 0 = fixed-$ mode
+    daily_pct: float   # 0 = fixed-$ mode
+
+
+def resolve_caps(store, settings: Settings, equity: float) -> RiskCaps:
+    """Merge /risk store overrides → env Settings → legacy fixed $ values.
+
+    Store keys (set by the owner's /risk command): risk_trade_pct,
+    risk_daily_pct, risk_stop_pct. A pct > 0 sizes the cap as a percentage
+    of current equity; 0 falls back to the fixed dollar amount (or turns
+    the stop-loss off).
+    """
+
+    def pick(key: str, default: float) -> float:
+        raw = store.get_state(key)
+        if raw:
+            try:
+                value = float(raw)
+            except ValueError:
+                return float(default)
+            if value >= 0:
+                return value
+        return float(default)
+
+    trade_pct = pick("risk_trade_pct", settings.risk_per_trade_pct)
+    daily_pct = pick("risk_daily_pct", settings.daily_loss_pct)
+    stop_pct = pick("risk_stop_pct", settings.stop_loss_pct)
+
+    notional = equity * trade_pct / 100.0 if trade_pct > 0 else settings.per_trade_notional
+    daily_cap = equity * daily_pct / 100.0 if daily_pct > 0 else settings.daily_max_loss
+    if notional <= 0:
+        notional = settings.per_trade_notional
+    if daily_cap <= 0:
+        daily_cap = settings.daily_max_loss
+    return RiskCaps(notional, daily_cap, stop_pct, trade_pct, daily_pct)
+
+
+@dataclass(frozen=True)
 class RiskDecision:
     allowed: bool
     reason: str

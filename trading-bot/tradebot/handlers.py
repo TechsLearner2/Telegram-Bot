@@ -13,6 +13,7 @@ from telegram.ext import ContextTypes
 
 from . import auth
 from .backtest import run_backtest
+from .risk import resolve_caps
 from .executor import is_market_hours
 
 logger = logging.getLogger("tradebot.handlers")
@@ -26,6 +27,8 @@ HELP_TEXT = (
     "/log [n] — last n state changes (default 10)\n"
     "/backtest AAPL [fast] [slow] — SMA cross backtest with fees\n"
     "/symbols — active trading universe\n"
+    "/risk — view/set % risk caps + stop-loss (owner)\n"
+    "/stats — trading journal: win rate, expectancy, P&L\n"
     "/addsym TSLA [AMD …] · /delsym TSLA — trade ANY stock (owner)\n"
     "/kill — halt trading + cancel open orders (owner)\n"
     "/resume — clear the kill switch (owner)\n"
@@ -364,3 +367,144 @@ async def build_daily_summary(services: SimpleNamespace) -> str:
     lines.append(f"Universe: {', '.join(store.get_symbols(settings.symbols))}")
     lines.append(f"Kill switch: {'ACTIVE 🔴 (send /resume)' if store.killed else 'off 🟢'}")
     return "\n".join(lines)
+
+
+async def cmd_risk(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: view or set equity-relative risk caps and the stop-loss."""
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+    store = services.store
+    settings = services.settings
+    usage = (
+        "Usage:\n"
+        "/risk — show current settings\n"
+        "/risk trade <pct> — % of equity per trade (0 = fixed $)\n"
+        "/risk daily <pct> — % daily loss cap (0 = fixed $)\n"
+        "/risk stop <pct> — hard stop-loss % (0 = off)"
+    )
+    args = list(context.args or [])
+
+    if not args:
+        equity = 0.0
+        try:
+            equity = await asyncio.get_running_loop().run_in_executor(
+                None, services.client.balance
+            )
+        except Exception:  # noqa: BLE001 — show pct config even if the API is down
+            pass
+        caps = resolve_caps(store, settings, equity)
+        trade_line = (
+            f"{caps.trade_pct:g}% of equity ≈ {caps.per_trade_notional:,.0f} USD"
+            if caps.trade_pct > 0
+            else f"fixed {settings.per_trade_notional:,.0f} USD"
+        )
+        daily_line = (
+            f"{caps.daily_pct:g}% of equity ≈ {caps.daily_max_loss:,.0f} USD"
+            if caps.daily_pct > 0
+            else f"fixed {settings.daily_max_loss:,.0f} USD"
+        )
+        stop_line = f"{caps.stop_loss_pct:g}%" if caps.stop_loss_pct > 0 else "off"
+        text = (
+            "⚖️ *Risk configuration*\n"
+            f"Per trade: {trade_line}\n"
+            f"Daily cap: {daily_line}\n"
+            f"Stop-loss: {stop_line}\n"
+            f"Max positions: {settings.max_positions} (env)\n"
+            "\n*Set:* `/risk trade|daily|stop <pct>` (0 = off/fixed)\n"
+            "_Auto-halts + pings you when the daily cap trips._"
+        )
+        return await update.effective_message.reply_text(text, parse_mode="Markdown")
+
+    if len(args) != 2:
+        return await update.effective_message.reply_text(usage)
+    kind = args[0].lower()
+    bounds = {"trade": 50.0, "daily": 20.0, "stop": 50.0}
+    if kind not in bounds:
+        return await update.effective_message.reply_text(usage)
+    try:
+        value = float(args[1])
+    except ValueError:
+        return await update.effective_message.reply_text("❌ Percentage must be a number.")
+    if not 0.0 <= value <= bounds[kind]:
+        return await update.effective_message.reply_text(
+            f"❌ Out of range: use 0–{bounds[kind]:g}%."
+        )
+    store.set_state(f"risk_{kind}_pct", str(value))
+    store.log_event("risk_change", f"{kind} pct = {value:g}%")
+    note = " (0 = off → fixed $ fallback)" if value == 0 and kind in {"trade", "daily"} else ""
+    if kind == "stop" and value == 0:
+        note = " (stop-loss disabled)"
+    await update.effective_message.reply_text(
+        f"✅ {kind} risk = {value:g}%{note}\nSend /risk to review."
+    )
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Trading journal: FIFO-matched P&L from the recorded order log."""
+    services = _services(context)
+    if not _can_read(update, services):
+        return await _deny(update)
+    rows = services.store.order_history(1000)
+    if not rows:
+        return await update.effective_message.reply_text("📊 No orders yet — nothing to journal.")
+
+    lots: dict[str, list[list[float]]] = {}
+    realized: list[tuple[float, str]] = []
+    for row in rows:
+        sym = str(row["symbol"])
+        side = str(row["side"])
+        qty = float(row["quantity"])
+        price = float(row["price"])
+        if side == "BUY":
+            lots.setdefault(sym, []).append([qty, price])
+        elif side == "SELL" and qty > 0:
+            queue = lots.setdefault(sym, [])
+            remaining = qty
+            sell_pnl = 0.0
+            while remaining > 1e-6 and queue:
+                lot = queue[0]
+                take = min(remaining, lot[0])
+                sell_pnl += (price - lot[1]) * take
+                lot[0] -= take
+                remaining -= take
+                if lot[0] <= 1e-6:
+                    queue.pop(0)
+            realized.append((sell_pnl, sym))  # one journal trade per SELL
+
+    open_lots = [
+        (sym, lot[0], lot[1])
+        for sym, queue in lots.items()
+        for lot in queue
+        if lot[0] > 1e-6
+    ]
+    lines = ["📊 *Trading journal*"]
+    if realized:
+        wins = [p for p, _ in realized if p > 0]
+        losses = [p for p, _ in realized if p < 0]
+        flats = [p for p, _ in realized if p == 0]
+        total = sum(p for p, _ in realized)
+        n = len(realized)
+        avg_win = sum(wins) / len(wins) if wins else 0.0
+        avg_loss = sum(losses) / len(losses) if losses else 0.0
+        best = max(realized, key=lambda t: t[0])
+        worst = min(realized, key=lambda t: t[0])
+        lines += [
+            f"Closed trades: {n} · win rate {100.0 * len(wins) / n:.0f}% "
+            f"({len(wins)}W/{len(losses)}L/{len(flats)}E)",
+            f"Avg win {avg_win:+,.2f} · avg loss {avg_loss:+,.2f} · "
+            f"expectancy {total / n:+,.2f}/trade",
+            f"Realized P&L: {total:+,.2f} USD",
+            f"Best: {best[0]:+,.2f} ({best[1]}) · Worst: {worst[0]:+,.2f} ({worst[1]})",
+        ]
+    else:
+        lines.append("No closed trades yet — open lots only.")
+    if open_lots:
+        cost = sum(q * p for _, q, p in open_lots)
+        lines.append(
+            "Open lots: "
+            + ", ".join(f"{s} x{q:g} @ {p:,.2f}" for s, q, p in open_lots)
+            + f" (cost {cost:,.2f})"
+        )
+    lines.append("_Paper only — expectancy is a sample statistic, not a promise._")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="Markdown")

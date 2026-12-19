@@ -153,14 +153,15 @@ async def test_sell_flow_closes_held_position():
 
 @pytest.mark.asyncio
 async def test_daily_loss_cap_blocks_buys():
+    # Since the safety pack, a breached cap AUTO-HALTS the cycle up front
+    # (see test_daily_loss_cap_auto_halts_and_pings) — no entries, no loop.
     store = Store(":memory:")
     store.set_day_start_equity(WED_NOON.date().isoformat(), 12_000.0)
     client = FakeClient(closes=BUY_SERIES, equity=10_000.0)  # -2000 vs cap 200
     summary = await _executor(_settings(), client, store).cycle()
     assert not client.placed
-    assert any("blocked BUY" in action for action in summary["actions"])
-    events = store.recent_events(50)
-    assert any(kind == "risk_block" for _, kind, _ in events)
+    assert store.killed is True
+    assert summary["skipped"] == "daily_loss_cap"
 
 
 @pytest.mark.asyncio
@@ -256,3 +257,115 @@ async def test_notifier_failure_does_not_break_submit():
     ex.notifier = boom
     result = await ex._submit("AAPL", "BUY", 3, 250.0)
     assert result.startswith("submitted")  # trading survives a failed DM
+
+
+# ── safety & risk pack ──────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_daily_loss_cap_auto_halts_and_pings():
+    store = Store(":memory:")
+    store.set_day_start_equity("2026-12-16", 10_500.0)   # day start above equity
+    client = FakeClient(closes=BUY_SERIES, equity=10_000.0)  # P&L -500 ≤ -200
+    ex = _executor(_settings(), client, store)
+    pings: list[str] = []
+
+    async def notifier(text: str) -> None:
+        pings.append(text)
+
+    ex.notifier = notifier
+    summary = await ex.cycle()
+
+    assert store.killed is True
+    assert summary["skipped"] == "daily_loss_cap"
+    assert any("Daily loss cap" in p for p in pings)
+    assert not client.placed, "no entries may fire once the cap trips"
+    events = [kind for _t, kind, _d in store.recent_events(10)]
+    assert "kill" in events
+
+
+@pytest.mark.asyncio
+async def test_signal_ping_fires_once_per_change_and_entry_recorded():
+    store = Store(":memory:")
+    client = FakeClient(closes=BUY_SERIES, equity=10_000.0)
+    ex = _executor(_settings(), client, store)
+    pings: list[str] = []
+
+    async def notifier(text: str) -> None:
+        pings.append(text)
+
+    ex.notifier = notifier
+    await ex.cycle()                     # HOLD → BUY: signal ping + trade ping
+    assert float(store.get_state("entry_price_AAPL")) == 20.0
+    client._positions = {"AAPL": 3.0}    # now holding
+    await ex.cycle()                     # BUY again: no new signal ping
+
+    signal_pings = [p for p in pings if p.startswith("📈 SIGNAL")]
+    assert len(signal_pings) == 1
+    assert "BUY AAPL" in signal_pings[0]
+    assert len([p for p in pings if "PAPER TRADE" in p]) == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_loss_exits_and_pings():
+    store = Store(":memory:")
+    store.set_state("entry_price_AAPL", "30.0")           # entry far above market
+    client = FakeClient(closes=BUY_SERIES, equity=10_000.0, positions={"AAPL": 3.0})
+    ex = _executor(_settings(), client, store)            # default stop 2% → 29.40
+    pings: list[str] = []
+
+    async def notifier(text: str) -> None:
+        pings.append(text)
+
+    ex.notifier = notifier
+    summary = await ex.cycle()
+
+    assert client.placed, "stop-loss must submit the SELL"
+    assert any("STOP-LOSS" in p for p in pings)
+    assert store.get_state("entry_price_AAPL") == ""      # entry cleared
+    events = [kind for _t, kind, _d in store.recent_events(10)]
+    assert "stop_loss" in events
+    assert any(str(a).startswith("submitted") for a in summary["actions"])
+
+
+@pytest.mark.asyncio
+async def test_blocked_signal_pings_the_reason():
+    store = Store(":memory:")
+    store.set_symbols(["AAPL"])
+    client = FakeClient(closes=BUY_SERIES, equity=10_000.0, positions={"MSFT": 5.0})
+    ex = _executor(_settings(max_positions=1), client, store)
+    pings: list[str] = []
+
+    async def notifier(text: str) -> None:
+        pings.append(text)
+
+    ex.notifier = notifier
+    await ex.cycle()
+
+    blocked = [p for p in pings if "SIGNAL: BUY AAPL" in p and "blocked" in p]
+    assert blocked, f"expected a blocked-signal ping, got: {pings}"
+    assert "max positions" in blocked[0]
+
+
+@pytest.mark.asyncio
+async def test_error_ping_fires_then_throttles():
+    import time as time_mod
+
+    import tradebot.executor as exmod
+
+    store = Store(":memory:")
+    client = FakeClient()
+    ex = _executor(_settings(), client, store)
+    pings: list[str] = []
+
+    async def notifier(text: str) -> None:
+        pings.append(text)
+
+    ex.notifier = notifier
+    await ex._ping_error("boom one")                       # first → always pings
+    ex._last_error_ping = time_mod.monotonic()             # just pinged
+    await ex._ping_error("boom two")                       # inside window → throttled
+    ex._last_error_ping = time_mod.monotonic() - (exmod.ERROR_PING_THROTTLE + 1)
+    await ex._ping_error("boom three")                     # past window → pings
+    assert len(pings) == 2
+    assert "boom one" in pings[0] and "boom three" in pings[1]
+    assert "Strategy error" in pings[0]

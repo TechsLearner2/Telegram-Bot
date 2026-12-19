@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from dataclasses import replace
 from datetime import datetime, time as dtime
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from .config import Settings
-from .risk import check_entry, check_exit
+from .risk import check_entry, check_exit, resolve_caps
 from .store import Store
 from .strategy import BUY, SELL, generate_signal
 from .webull_paper import WebullPaperClient, build_order
@@ -21,6 +23,9 @@ from .webull_paper import WebullPaperClient, build_order
 logger = logging.getLogger("tradebot.executor")
 
 NEW_YORK = ZoneInfo("America/New_York")
+
+# Owner gets at most one strategy-error DM per 30 minutes (first one is instant).
+ERROR_PING_THROTTLE = 1800.0
 
 
 def is_market_hours(now: datetime | None = None) -> bool:
@@ -48,6 +53,8 @@ class TradingExecutor:
         # Set by main() after the application exists: async (text) -> None.
         # Called on every successfully submitted paper order (owner DM ping).
         self.notifier = None
+        self._last_signal: dict[str, str] = {}
+        self._last_error_ping: float | None = None
 
     def stop(self) -> None:
         self._stop.set()
@@ -60,6 +67,7 @@ class TradingExecutor:
             except Exception as exc:  # noqa: BLE001 — the loop must survive anything
                 logger.exception("cycle failed")
                 self.store.log_event("cycle_error", str(exc)[:500])
+                await self._ping_error(str(exc))
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=self.settings.poll_seconds)
             except asyncio.TimeoutError:
@@ -96,6 +104,51 @@ class TradingExecutor:
             for o in open_orders
             if o.get("symbol")
         }
+
+        # Equity-relative caps (/risk overrides → env → fixed $ fallbacks).
+        caps = resolve_caps(self.store, settings, equity)
+        eff = replace(
+            settings,
+            per_trade_notional=caps.per_trade_notional,
+            daily_max_loss=caps.daily_max_loss,
+        )
+
+        # Daily loss cap → auto-halt + owner ping (mirrors /kill: cancels orders).
+        if day_start is not None and (equity - day_start) <= -caps.daily_max_loss:
+            if not self.store.killed:
+                self.store.set_kill(True)
+                self.store.log_event(
+                    "kill",
+                    f"daily loss cap breached ({equity - day_start:.2f} <= "
+                    f"-{caps.daily_max_loss:.2f}) — auto-halt",
+                )
+                cancelled = 0
+                for order in open_orders:
+                    client_order_id = (
+                        order.get("clientOrderOrderId")
+                        or order.get("client_order_id")
+                        or order.get("clientOrderId")
+                    )
+                    if not client_order_id:
+                        continue
+                    try:
+                        ok, _ = await loop.run_in_executor(
+                            None, self.client.cancel, str(client_order_id)
+                        )
+                        if ok:
+                            cancelled += 1
+                    except Exception as exc:  # noqa: BLE001
+                        self.store.log_event("kill_cancel_error", str(exc)[:300])
+                self.store.log_event("kill_cancelled", f"{cancelled} open order(s) cancelled")
+                await self._notify(
+                    f"🛑 Daily loss cap hit ({equity - day_start:,.2f} ≤ "
+                    f"-{caps.daily_max_loss:,.2f}) — trading HALTED, "
+                    f"{cancelled} open order(s) cancelled. Send /resume to re-arm."
+                )
+            summary["killed"] = True
+            summary["skipped"] = "daily_loss_cap"
+            return summary
+
         positions = await loop.run_in_executor(None, self.client.positions)
 
         # Universe is runtime-editable (/addsym · /delsym) — read it every cycle.
@@ -110,9 +163,38 @@ class TradingExecutor:
             closes = [float(b["close"]) for b in bars]
             signal = generate_signal(closes, settings.fast, settings.slow)
 
+            # Signal-change ping (HOLD→BUY/SELL only — never repeats a held signal).
+            ping: str | None = None
+            if signal.action in (BUY, SELL) and self._last_signal.get(symbol) != signal.action:
+                ping = f"📈 SIGNAL: {signal.action} {symbol} @ {signal.price:,.2f}"
+            self._last_signal[symbol] = signal.action
+
+            # Position stop-loss — independent of the SMA cross, exits at the
+            # hard % from OUR recorded entry (entry_price_<symbol> state).
+            if caps.stop_loss_pct > 0 and symbol in positions and symbol not in pending_symbols:
+                entry = self._entry_price(symbol)
+                qty = int(positions.get(symbol, 0))
+                if entry > 0 and qty >= 1 and signal.price > 0:
+                    if signal.price <= entry * (1.0 - caps.stop_loss_pct / 100.0):
+                        pct = (signal.price / entry - 1.0) * 100.0
+                        result = await self._submit(symbol, "SELL", qty, signal.price)
+                        summary["actions"].append(result)
+                        if result.startswith("submitted"):
+                            self.store.set_state(f"entry_price_{symbol}", "")
+                            self.store.log_event(
+                                "stop_loss",
+                                f"{symbol} exit @ {signal.price:.2f} "
+                                f"(entry {entry:.2f}, {pct:+.1f}%)",
+                            )
+                            await self._notify(
+                                f"🛑 STOP-LOSS: SELL {symbol} x{qty} @ {signal.price:,.2f} "
+                                f"({pct:+.1f}% from entry {entry:,.2f})"
+                            )
+                        continue
+
             if signal.action == BUY and symbol not in positions:
                 decision = check_entry(
-                    settings=settings,
+                    settings=eff,
                     killed=self.store.killed,
                     symbol=symbol,
                     price=signal.price,
@@ -124,9 +206,17 @@ class TradingExecutor:
                 if not decision.allowed:
                     self.store.log_event("risk_block", f"BUY {symbol}: {decision.reason}")
                     summary["actions"].append(f"blocked BUY {symbol}: {decision.reason}")
+                    if ping:
+                        await self._notify(f"{ping} — ⛔ blocked: {decision.reason}")
+                        ping = None
                     continue
+                if ping:
+                    await self._notify(ping)
+                    ping = None
                 result = await self._submit(symbol, "BUY", decision.quantity, signal.price)
                 summary["actions"].append(result)
+                if result.startswith("submitted"):
+                    self.store.set_state(f"entry_price_{symbol}", str(signal.price))
 
             elif signal.action == SELL and symbol in positions:
                 decision = check_exit(
@@ -138,12 +228,44 @@ class TradingExecutor:
                 if not decision.allowed:
                     self.store.log_event("risk_block", f"SELL {symbol}: {decision.reason}")
                     summary["actions"].append(f"blocked SELL {symbol}: {decision.reason}")
+                    if ping:
+                        await self._notify(f"{ping} — ⛔ blocked: {decision.reason}")
+                        ping = None
                     continue
+                if ping:
+                    await self._notify(ping)
+                    ping = None
                 result = await self._submit(symbol, "SELL", decision.quantity, signal.price)
                 summary["actions"].append(result)
+                if result.startswith("submitted"):
+                    self.store.set_state(f"entry_price_{symbol}", "")
+
+            if ping:
+                # Signal changed but no action this cycle (e.g. already holding).
+                await self._notify(ping)
 
         summary["market_open"] = True
         return summary
+
+    def _entry_price(self, symbol: str) -> float:
+        raw = self.store.get_state(f"entry_price_{symbol}")
+        if not raw:
+            return 0.0
+        try:
+            return float(raw)
+        except ValueError:
+            return 0.0
+
+    async def _ping_error(self, message: str) -> None:
+        """Throttled owner alert for repeating strategy errors."""
+        now = time.monotonic()
+        if (
+            self._last_error_ping is not None
+            and now - self._last_error_ping < ERROR_PING_THROTTLE
+        ):
+            return
+        self._last_error_ping = now
+        await self._notify(f"⚠️ Strategy error (loop still running): {message[:200]}")
 
     async def _submit(self, symbol: str, side: str, qty: int, price: float) -> str:
         """Preview first, place only on a clean preview — every step logged."""
