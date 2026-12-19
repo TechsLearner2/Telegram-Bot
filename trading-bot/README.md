@@ -70,7 +70,7 @@ SQLite (events, orders, kill flag, day-start equity)
 | `/backtest AAPL [fast] [low]` | SMA cross backtest with fees/slippage |
 | `/symbols` | active auto-trading universe |
 | `/watchlist [TSLA AMD …]` | **set your whole list in one message** (owner) — view with no args, `clear` to reset |
-| `/watchlist webull [name]` | **import your Webull app watchlist via API** (the bot's app key/secret can read it) |
+| `/watchlist webull [name]` | **import your Webull app watchlist via API** — US UAT data only: non-US/OTC tickers in the list error out (bot suggests a US-only list or manual set) |
 | `/addsym TSLA [AMD …]` | trade **any** stock (owner; same risk caps, max 20) |
 | `/delsym TSLA` | stop auto-trading a symbol (owner) |
 | `/risk [trade\|daily\|stop <pct>]` | view/set **equity-% risk caps** + stop-loss (owner) |
