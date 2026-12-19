@@ -102,6 +102,8 @@ Configure it with three env vars (see `.env.example`):
 | `RISK_PER_TRADE_PCT` | `0` | % of equity per trade (0 = fixed `RISK_PER_TRADE_NOTIONAL`) |
 | `DAILY_LOSS_PCT` | `0` | % of equity daily loss cap (0 = fixed `RISK_DAILY_MAX_LOSS`) |
 | `STOP_LOSS_PCT` | `2` | hard stop-loss % from entry (0 = off); `/risk stop` overrides |
+| `RENDER_API_KEY` | *(empty = off)* | Render API key (Account Settings → API Keys) enables **auto-persist** of universe changes |
+| `RENDER_SERVICE_ID` | *(empty = off)* | your service id from the Render dashboard URL (`svc-…`) |
 
 ### Safety & risk pack
 
@@ -121,6 +123,11 @@ Configure it with three env vars (see `.env.example`):
 
 ### Unlimited universe + AI on any ticker + pings
 
+- **Auto-persist to Render env** — with `RENDER_API_KEY` + `RENDER_SERVICE_ID`
+  set, every universe change (`/watchlist`, `/addsym`, `/delsym`) is saved to
+  the service's `STRATEGY_SYMBOLS` env var via Render's Public API
+  (single-key `PUT` — never the bulk replace). Nothing restarts immediately;
+  the value applies on your next deploy and survives every redeploy after.
 - **Pull your Webull app watchlist** — `/watchlist webull` calls Webull's
   official watchlist API with the bot's existing app credentials (same call
   as the official SDK sample) and imports every ticker: signals, pings, AI

@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+
+import httpx
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -255,6 +257,55 @@ async def cmd_backtest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 _SYM_RE = re.compile(r"^[A-Z]{1,6}(?:\.[A-Z])?$")
 
 
+def _persist_line(sync: str, symbols) -> str:
+    """Merge the Render sync result into a reply: success replaces the manual
+    copy-paste line; failure keeps both; unconfigured keeps the manual line."""
+    manual = f"To survive redeploys, set on Render:\n`STRATEGY_SYMBOLS={','.join(symbols)}`"
+    if sync.startswith("💾"):
+        return sync
+    if sync:
+        return f"{sync}\nManual fallback: `STRATEGY_SYMBOLS={','.join(symbols)}`"
+    return manual
+
+
+async def sync_render_env(services, symbols) -> str:
+    """Upsert STRATEGY_SYMBOLS on the Render service via the Public API.
+
+    Uses PUT /v1/services/{id}/env-vars/{key} (single-key upsert — never the
+    bulk PUT, which replaces ALL vars). Render applies env changes on the
+    next deploy, so nothing restarts now; the value survives future redeploys.
+    Returns a reply line ('' = not configured).
+    """
+    settings = services.settings
+    if not settings.render_api_key or not settings.render_service_id:
+        return ""
+    url = (
+        f"https://api.render.com/v1/services/{settings.render_service_id}"
+        "/env-vars/STRATEGY_SYMBOLS"
+    )
+    headers = {
+        "Authorization": f"Bearer {settings.render_api_key}",
+        "Accept": "application/json",
+    }
+    value = ",".join(symbols)
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            res = await client.put(url, headers=headers, json={"value": value})
+    except Exception as exc:  # noqa: BLE001 — sync must never break the command
+        return f"⚠️ Render sync failed: {str(exc)[:120]}"
+    if res.status_code in (200, 201):
+        try:
+            services.store.log_event("render_sync", f"STRATEGY_SYMBOLS={value}")
+        except Exception:  # noqa: BLE001
+            pass
+        return "💾 Saved to Render env — survives redeploys (applies on next deploy)."
+    if res.status_code == 401:
+        return "⚠️ Render sync failed: API key rejected (RENDER_API_KEY)."
+    if res.status_code == 404:
+        return "⚠️ Render sync failed: service not found (RENDER_SERVICE_ID)."
+    return f"⚠️ Render sync failed (HTTP {res.status_code})."
+
+
 async def cmd_symbols(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """List the active strategy universe (unlimited additions via /addsym)."""
     services = _services(context)
@@ -306,6 +357,9 @@ async def cmd_addsym(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         msg = "ℹ️ All requested symbols already in the universe."
     if dupes and to_add:
         msg += f" (already present: {', '.join(dupes)})"
+    sync = await sync_render_env(services, active)
+    if sync:
+        msg += f"\n{sync}"
     await update.effective_message.reply_text(f"{msg}\nUniverse: {', '.join(active)}")
 
 
@@ -333,6 +387,9 @@ async def cmd_delsym(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     msg = f"🛑 Removed from auto-trading: {', '.join(removed)}" if removed else "ℹ️ None of those were in the universe."
     if missing and removed:
         msg += f" (not found: {', '.join(missing)})"
+    sync = await sync_render_env(services, remaining)
+    if sync:
+        msg += f"\n{sync}"
     await update.effective_message.reply_text(f"{msg}\nUniverse: {', '.join(remaining)}")
 
 
@@ -359,17 +416,25 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             "Set (replaces the list): `/watchlist TSLA AMD COIN …`\n"
             "Import from your Webull app: `/watchlist webull [name]`\n"
             "Reset: `/watchlist clear`\n"
-            "_Runtime lists reset on redeploy — set `STRATEGY_SYMBOLS` on "
-            "Render for a permanent list._"
+            + (
+                "_Auto-sync: 💾 ON — universe changes are saved to Render env "
+                "automatically._"
+                if settings.render_api_key and settings.render_service_id
+                else "_Runtime lists reset on redeploy — set `STRATEGY_SYMBOLS` "
+                "on Render for a permanent list (or set RENDER_API_KEY + "
+                "RENDER_SERVICE_ID for auto-sync)._"
+            )
         )
         return await update.effective_message.reply_text(text, parse_mode="Markdown")
 
     if len(args) == 1 and args[0].lower() in {"clear", "reset", "default"}:
         store.set_symbols([])
         store.log_event("watchlist_set", "cleared -> env default")
-        return await update.effective_message.reply_text(
-            f"👁 Watchlist reset to default: {', '.join(default)}"
-        )
+        sync = await sync_render_env(services, default)
+        text = f"👁 Watchlist reset to default: {', '.join(default)}"
+        if sync:
+            text += f"\n{sync}"
+        return await update.effective_message.reply_text(text)
 
     head = args[0].lower()
     if head in {"webull", "pull", "import"}:
@@ -450,9 +515,10 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         if truncated:
             msg += f"\n⚠️ Cap {cap} — first {cap} of {total} imported."
-        msg += (
-            "\n\nSignals, pings, AI and auto-trades cover this list.\n"
-            f"To survive redeploys: `STRATEGY_SYMBOLS={','.join(clean)}`"
+        msg += "\n\nSignals, pings, AI and auto-trades cover this list.\n"
+        sync = await sync_render_env(services, clean)
+        msg += _persist_line(sync, clean).replace(
+            "To survive redeploys, set on Render:\n", "To survive redeploys: "
         )
         return await update.effective_message.reply_text(msg, parse_mode="Markdown")
 
@@ -472,13 +538,13 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
     store.set_symbols(seen)
     store.log_event("watchlist_set", ", ".join(seen))
+    sync = await sync_render_env(services, seen)
     await update.effective_message.reply_text(
         "👁 *Watchlist set* — now watching + executing:\n"
         f"{', '.join(seen)}\n\n"
         "Signals, pings, the AI and auto-trades all cover this list "
         "(same risk caps).\n"
-        "To survive redeploys, set on Render:\n"
-        f"`STRATEGY_SYMBOLS={','.join(seen)}`",
+        + _persist_line(sync, seen),
         parse_mode="Markdown",
     )
 

@@ -499,3 +499,114 @@ async def test_watchlist_webull_denied_for_non_owner():
     update = _update(uid=999)
     await handlers.cmd_watchlist(update, _context(services, ["webull"]))
     assert (await _reply_text(update)) == "Not authorized."
+
+
+# ── Render env auto-persist (Public API PUT upsert) ─────────
+
+class _FakeResp:
+    def __init__(self, status):
+        self.status_code = status
+
+
+def _patch_render_put(monkeypatch, status=200, exc=None):
+    calls = []
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+        async def put(self, url, **kwargs):
+            calls.append((url, kwargs))
+            if exc is not None:
+                raise exc
+            return _FakeResp(status)
+
+    monkeypatch.setattr(handlers.httpx, "AsyncClient", _FakeAsyncClient)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_sync_render_env_disabled_without_credentials():
+    services = _services()
+    assert await handlers.sync_render_env(services, ["TSLA"]) == ""
+
+
+@pytest.mark.asyncio
+async def test_sync_render_env_upserts_single_key(monkeypatch):
+    services = _services(render_api_key="rk-test", render_service_id="svc-123")
+    calls = _patch_render_put(monkeypatch, status=200)
+    line = await handlers.sync_render_env(services, ["TSLA", "AMD"])
+    assert "Saved to Render env" in line
+    assert len(calls) == 1
+    url, kwargs = calls[0]
+    assert url == (
+        "https://api.render.com/v1/services/svc-123/env-vars/STRATEGY_SYMBOLS"
+    )
+    assert kwargs["json"] == {"value": "TSLA,AMD"}
+    assert kwargs["headers"]["Authorization"] == "Bearer rk-test"
+    events = [kind for _t, kind, _d in services.store.recent_events(5)]
+    assert "render_sync" in events
+
+
+@pytest.mark.asyncio
+async def test_sync_render_env_error_mapping(monkeypatch):
+    services = _services(render_api_key="rk", render_service_id="svc-1")
+    _patch_render_put(monkeypatch, status=401)
+    assert "API key rejected" in await handlers.sync_render_env(services, ["A"])
+    _patch_render_put(monkeypatch, status=404)
+    assert "service not found" in await handlers.sync_render_env(services, ["A"])
+    _patch_render_put(monkeypatch, status=500)
+    assert "HTTP 500" in await handlers.sync_render_env(services, ["A"])
+    _patch_render_put(monkeypatch, exc=RuntimeError("dns down"))
+    assert "Render sync failed: dns down" in await handlers.sync_render_env(
+        services, ["A"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_watchlist_set_replies_with_sync_status(monkeypatch):
+    services = _services(render_api_key="rk", render_service_id="svc-1")
+    _patch_render_put(monkeypatch, status=200)
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services, ["TSLA", "AMD"]))
+    text = await _reply_text(update)
+    assert "Watchlist set" in text
+    assert "Saved to Render env" in text
+    assert "To survive redeploys, set on Render" not in text  # replaced by sync
+
+
+@pytest.mark.asyncio
+async def test_watchlist_set_keeps_manual_line_when_sync_fails(monkeypatch):
+    services = _services(render_api_key="rk", render_service_id="svc-1")
+    _patch_render_put(monkeypatch, status=500)
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services, ["TSLA"]))
+    text = await _reply_text(update)
+    assert "Render sync failed (HTTP 500)" in text
+    assert "Manual fallback: `STRATEGY_SYMBOLS=TSLA`" in text
+
+
+@pytest.mark.asyncio
+async def test_addsym_appends_sync_line(monkeypatch):
+    services = _services(render_api_key="rk", render_service_id="svc-1")
+    _patch_render_put(monkeypatch, status=200)
+    update = _update()
+    await handlers.cmd_addsym(update, _context(services, ["TSLA"]))
+    text = await _reply_text(update)
+    assert "Added to auto-trading: TSLA" in text
+    assert "Saved to Render env" in text
+
+
+@pytest.mark.asyncio
+async def test_watchlist_view_shows_autosync_on():
+    services = _services(render_api_key="rk", render_service_id="svc-1")
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services))
+    text = await _reply_text(update)
+    assert "Auto-sync: 💾 ON" in text
