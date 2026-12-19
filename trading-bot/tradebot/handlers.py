@@ -444,7 +444,9 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             watchlists = await loop.run_in_executor(None, client.list_watchlists)
         except Exception as exc:  # noqa: BLE001 — surface the API error, never crash
             return await update.effective_message.reply_text(
-                f"❌ Webull watchlist API error: {str(exc)[:200]}"
+                f"❌ Could not list your Webull watchlists:\n{str(exc)[:300]}\n\n"
+                "The sandbox may not expose watchlists on this account.\n"
+                "Set your list manually instead: /watchlist AAPL MSFT TSLA …"
             )
         if not watchlists:
             return await update.effective_message.reply_text(
@@ -490,8 +492,21 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         try:
             symbols = await loop.run_in_executor(None, client.watchlist_symbols, wl_id)
         except Exception as exc:  # noqa: BLE001
+            detail = str(exc)[:300]
+            if "INVALID_SYMBOL" in detail or "get_instruments" in detail:
+                hint = (
+                    "The US sandbox data can't resolve every instrument in "
+                    "that watchlist — common for non-US, OTC or crypto "
+                    "tickers (UAT carries US equities)."
+                )
+            else:
+                hint = "The sandbox couldn't read that watchlist's contents."
             return await update.effective_message.reply_text(
-                f"❌ Webull watchlist API error: {str(exc)[:200]}"
+                f"❌ Watchlist import failed:\n{detail}\n\n"
+                f"{hint}\n\nOptions:\n"
+                "• Make a US-only watchlist in the Webull app, then: "
+                "/watchlist webull <name>\n"
+                "• Or set it manually: /watchlist AAPL MSFT TSLA …"
             )
         clean: list[str] = []
         for sym in symbols:

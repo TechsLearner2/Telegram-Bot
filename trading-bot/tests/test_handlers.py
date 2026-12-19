@@ -471,7 +471,10 @@ async def test_watchlist_webull_api_error_and_empty():
     services.client.list_watchlists = boom
     update = _update()
     await handlers.cmd_watchlist(update, _context(services, ["webull"]))
-    assert "Webull watchlist API error: sandbox 403" in await _reply_text(update)
+    text = await _reply_text(update)
+    assert "Could not list your Webull watchlists" in text
+    assert "sandbox 403" in text
+    assert "Set your list manually instead" in text
 
     services.client.list_watchlists = lambda: []
     update = _update()
@@ -610,3 +613,48 @@ async def test_watchlist_view_shows_autosync_on():
     await handlers.cmd_watchlist(update, _context(services))
     text = await _reply_text(update)
     assert "Auto-sync: 💾 ON" in text
+
+
+@pytest.mark.asyncio
+async def test_watchlist_instruments_invalid_symbol_gets_actionable_hint():
+    """UAT can't resolve non-US instruments (INVALID_SYMBOL) → two clear options."""
+    services = _services()
+    services.client.list_watchlists = lambda: [{"watchlist_id": "w1", "name": "MY Favs"}]
+
+    def boom(wl_id):
+        raise RuntimeError(
+            "get_instruments failed with HTTP 400: {'code': 'INVALID_SYMBOL', "
+            "'message': 'requested symbols not found in category per sandbox data'}"
+        )
+
+    services.client.watchlist_symbols = boom
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    text = await _reply_text(update)
+    assert "Watchlist import failed" in text
+    assert "INVALID_SYMBOL" in text
+    assert "US sandbox data can't resolve" in text
+    assert "US-only watchlist" in text
+    assert "/watchlist AAPL MSFT TSLA" in text
+    # universe must remain untouched on failure
+    assert services.store.get_symbols(services.settings.symbols) == (
+        "AAPL", "MSFT", "NVDA",
+    )
+
+
+@pytest.mark.asyncio
+async def test_watchlist_generic_instruments_error_still_gives_options():
+    services = _services()
+    services.client.list_watchlists = lambda: [{"watchlist_id": "w1", "name": "Tech"}]
+
+    def boom(wl_id):
+        raise RuntimeError("connection reset")
+
+    services.client.watchlist_symbols = boom
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    text = await _reply_text(update)
+    assert "Watchlist import failed" in text
+    assert "connection reset" in text
+    assert "couldn't read that watchlist" in text
+    assert "set it manually" in text
