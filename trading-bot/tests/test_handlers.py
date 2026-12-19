@@ -265,3 +265,89 @@ def test_next_summary_run_math():
     run = handlers.next_summary_run(evening)
     assert (run.hour, run.minute) == (16, 10)
     assert run.date() > evening.date()           # rolls to tomorrow
+
+
+# ── /risk ───────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_risk_view_then_set_then_view():
+    services = _services()
+    update = _update()
+    await handlers.cmd_risk(update, _context(services))
+    text = await _reply_text(update)
+    assert "Risk configuration" in text
+    assert "fixed 1,000 USD" in text
+    assert "Stop-loss: 2%" in text
+
+    update = _update()
+    await handlers.cmd_risk(update, _context(services, ["trade", "1.5"]))
+    assert "trade risk = 1.5%" in await _reply_text(update)
+    assert services.store.get_state("risk_trade_pct") == "1.5"
+
+    update = _update()
+    await handlers.cmd_risk(update, _context(services))
+    text = await _reply_text(update)
+    assert "1.5% of equity" in text
+    events = [kind for _t, kind, _d in services.store.recent_events(10)]
+    assert "risk_change" in events
+
+
+@pytest.mark.asyncio
+async def test_risk_rejects_bad_input_and_non_owners():
+    services = _services()
+    update = _update()
+    await handlers.cmd_risk(update, _context(services, ["trade", "99"]))
+    assert "Out of range" in await _reply_text(update)
+
+    update = _update()
+    await handlers.cmd_risk(update, _context(services, ["frob", "1"]))
+    assert "Usage" in await _reply_text(update)
+
+    update = _update(uid=999)
+    await handlers.cmd_risk(update, _context(services, ["trade", "1"]))
+    assert (await _reply_text(update)) == "Not authorized."
+
+
+@pytest.mark.asyncio
+async def test_risk_stop_zero_disables():
+    services = _services()
+    update = _update()
+    await handlers.cmd_risk(update, _context(services, ["stop", "0"]))
+    assert "stop-loss disabled" in await _reply_text(update)
+    update = _update()
+    await handlers.cmd_risk(update, _context(services))
+    assert "Stop-loss: off" in await _reply_text(update)
+
+
+# ── /stats ──────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_stats_fifo_journal():
+    services = _services()
+    st = services.store
+    st.log_order("c1", "AAPL", "BUY", 10, 10.0, "submitted")
+    st.log_order("c2", "AAPL", "BUY", 5, 12.0, "submitted")
+    st.log_order("c3", "AAPL", "SELL", 12, 15.0, "submitted")
+    st.log_order("c4", "MSFT", "BUY", 1, 100.0, "preview_rejected")  # ignored
+
+    update = _update()
+    await handlers.cmd_stats(update, _context(services))
+    text = await _reply_text(update)
+    assert "Closed trades: 1" in text
+    assert "win rate 100%" in text
+    assert "Realized P&L: +56.00" in text       # 10×(15−10) + 2×(15−12)
+    assert "expectancy +56.00" in text
+    assert "Open lots: AAPL x3 @ 12.00" in text
+    assert "Best: +56.00" in text
+
+
+@pytest.mark.asyncio
+async def test_stats_empty_and_denied():
+    services = _services()
+    update = _update()
+    await handlers.cmd_stats(update, _context(services))
+    assert "No orders yet" in await _reply_text(update)
+
+    update = _update(uid=999)
+    await handlers.cmd_stats(update, _context(services))
+    assert (await _reply_text(update)) == "Not authorized."

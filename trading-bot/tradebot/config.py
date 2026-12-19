@@ -78,6 +78,11 @@ class Settings:
     per_trade_notional: float = 1000.0
     max_positions: int = 3
     daily_max_loss: float = 200.0
+    # Equity-relative risk (0 = off → use the fixed $ values above).
+    # Overridable at runtime via /risk (store state wins over these).
+    risk_per_trade_pct: float = 0.0
+    daily_loss_pct: float = 0.0
+    stop_loss_pct: float = 2.0  # per-position hard stop; 0 = off
     poll_seconds: int = 60
     fee_bps: float = 10.0
     slippage_bps: float = 5.0
@@ -138,8 +143,18 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
 
     per_trade_notional = _env_float(env, "RISK_PER_TRADE_NOTIONAL", 1000.0)
     max_positions = _env_int(env, "RISK_MAX_POSITIONS", 3)
-    daily_max_loss = _env_float(env, "RISK_DAILY_MAX_LOSS", 200.0)
-    if per_trade_notional <= 0 or max_positions < 1 or daily_max_loss <= 0:
+    daily_loss = _env_float(env, "RISK_DAILY_MAX_LOSS", 200.0)
+    risk_per_trade_pct = _env_float(env, "RISK_PER_TRADE_PCT", 0.0)
+    daily_loss_pct = _env_float(env, "DAILY_LOSS_PCT", 0.0)
+    stop_loss_pct = _env_float(env, "STOP_LOSS_PCT", 2.0)
+    if (
+        per_trade_notional <= 0
+        or max_positions < 1
+        or daily_loss <= 0
+        or risk_per_trade_pct < 0
+        or daily_loss_pct < 0
+        or stop_loss_pct < 0
+    ):
         raise ValueError("risk limits must be positive (notional > 0, positions >= 1, loss > 0)")
 
     return Settings(
@@ -157,7 +172,10 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
         backtest_timespan=_env(env, "BACKTEST_TIMESPAN", "D").upper(),
         per_trade_notional=per_trade_notional,
         max_positions=max_positions,
-        daily_max_loss=daily_max_loss,
+        daily_max_loss=daily_loss,
+        risk_per_trade_pct=risk_per_trade_pct,
+        daily_loss_pct=daily_loss_pct,
+        stop_loss_pct=stop_loss_pct,
         poll_seconds=max(15, _env_int(env, "TRADE_POLL_SECONDS", 60)),
         fee_bps=_env_float(env, "BACKTEST_FEE_BPS", 10.0),
         slippage_bps=_env_float(env, "BACKTEST_SLIPPAGE_BPS", 5.0),

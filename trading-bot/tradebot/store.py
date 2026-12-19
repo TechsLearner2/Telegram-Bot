@@ -90,6 +90,16 @@ class Store:
         return [(row["ts"], row["kind"], row["detail"]) for row in reversed(rows)]
 
     # ── orders ────────────────────────────────────────────
+    def order_history(self, limit: int = 1000) -> list:
+        """Submitted fills, oldest first — feeds the /stats journal."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT ts, symbol, side, quantity, price FROM orders"
+                " WHERE status = 'submitted' ORDER BY ts ASC LIMIT ?",
+                (limit,),
+            )
+            return cur.fetchall()
+
     def log_order(
         self,
         client_order_id: str,

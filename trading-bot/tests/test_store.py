@@ -84,3 +84,13 @@ def test_symbol_universe_default_override_and_reset():
     # empty override → back to default (never an empty universe)
     store.set_symbols([])
     assert store.get_symbols(("AAPL",)) == ("AAPL",)
+
+
+def test_order_history_returns_only_submitted_fills():
+    store = Store(":memory:")
+    store.log_order("c1", "AAPL", "BUY", 10, 10.0, "submitted")
+    store.log_order("c2", "AAPL", "BUY", 10, 10.0, "preview_rejected")
+    store.log_order("c3", "MSFT", "SELL", 2, 15.0, "submitted")
+    rows = store.order_history()
+    assert [r["symbol"] for r in rows] == ["AAPL", "MSFT"]
+    assert [r["side"] for r in rows] == ["BUY", "SELL"]

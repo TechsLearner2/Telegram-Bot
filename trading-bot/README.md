@@ -71,6 +71,8 @@ SQLite (events, orders, kill flag, day-start equity)
 | `/symbols` | active auto-trading universe |
 | `/addsym TSLA [AMD …]` | trade **any** stock (owner; same risk caps, max 20) |
 | `/delsym TSLA` | stop auto-trading a symbol (owner) |
+| `/risk [trade\|daily\|stop <pct>]` | view/set **equity-% risk caps** + stop-loss (owner) |
+| `/stats` | trading journal: win rate, expectancy, realized P&L, open lots |
 | *(any message)* | AI advisor replies with **live-state analysis** + trained knowledge — advisory only, never executes |
 | `/research <question>` | **Live web research** (OpenRouter web-search plugin) + sandbox state — needs `AI_WEB_SEARCH=1` |
 | `/kill` | Halt trading **and cancel open orders** |
@@ -95,6 +97,25 @@ Configure it with three env vars (see `.env.example`):
 | `AI_BASE_URL` | `https://openrouter.ai/api/v1` | any OpenRouter-compatible endpoint |
 | `AI_MODEL` | `openrouter/free` | model id — prefer a concrete one (e.g. `openai/gpt-4o-mini`); the free auto-router can return empty answers |
 | `AI_WEB_SEARCH` | `0` | `1` = web-search plugin for `/research` (and plain answers) |
+| `RISK_PER_TRADE_PCT` | `0` | % of equity per trade (0 = fixed `RISK_PER_TRADE_NOTIONAL`) |
+| `DAILY_LOSS_PCT` | `0` | % of equity daily loss cap (0 = fixed `RISK_DAILY_MAX_LOSS`) |
+| `STOP_LOSS_PCT` | `2` | hard stop-loss % from entry (0 = off); `/risk stop` overrides |
+
+### Safety & risk pack
+
+- **Strategy-error pings** — a repeating `cycle failed` DMs you (throttled
+  1/30 min) instead of hiding in logs
+- **Daily-loss-cap auto-halt** — when the cap trips the bot cancels open
+  orders, kills trading, and pings you (`/resume` to re-arm)
+- **Signal pings** — every new BUY/SELL signal DMs you once, with the
+  blocked reason when risk gates it (never repeats a held signal)
+- **Equity-% risk caps** — `/risk trade 0.5` sizes each trade as 0.5% of
+  equity (auto-fits any account balance); `/risk daily 2` the daily cap;
+  `0` falls back to the fixed $ values
+- **Stop-loss** — hard % exit from your recorded entry (default 2%,
+  `/risk stop 1.5`, `0` = off) with a 🛑 ping — independent of the SMA cross
+- **`/stats` journal** — FIFO-matched win rate, avg win/loss, expectancy,
+  best/worst, open lots — straight from the order log
 
 ### Unlimited universe + AI on any ticker + pings
 

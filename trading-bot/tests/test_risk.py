@@ -89,3 +89,60 @@ def test_exit_blocked_when_kill_or_pending_or_absent():
     assert not check_exit(killed=True, symbol="AAPL", positions={"AAPL": 10.0}, pending_symbols=set()).allowed
     assert not check_exit(killed=False, symbol="AAPL", positions={"AAPL": 10.0}, pending_symbols={"AAPL"}).allowed
     assert not check_exit(killed=False, symbol="AAPL", positions={}, pending_symbols=set()).allowed
+
+
+# ── resolve_caps: fixed $ vs equity-% vs /risk overrides ────
+
+class _StateStore:
+    def __init__(self, state=None):
+        self.state = dict(state or {})
+
+    def get_state(self, key):
+        return self.state.get(key)
+
+
+def test_resolve_caps_fixed_defaults():
+    from tradebot.config import Settings
+    from tradebot.risk import resolve_caps
+
+    caps = resolve_caps(_StateStore(), Settings(), 50_000.0)
+    assert caps.per_trade_notional == 1000.0
+    assert caps.daily_max_loss == 200.0
+    assert caps.stop_loss_pct == 2.0
+    assert caps.trade_pct == 0.0 and caps.daily_pct == 0.0
+
+
+def test_resolve_caps_env_percentages():
+    from tradebot.config import Settings
+    from tradebot.risk import resolve_caps
+
+    settings = Settings(risk_per_trade_pct=1.5, daily_loss_pct=3.0, stop_loss_pct=4.0)
+    caps = resolve_caps(_StateStore(), settings, 100_000.0)
+    assert caps.per_trade_notional == 1500.0     # 1.5% of 100k
+    assert caps.daily_max_loss == 3000.0        # 3% of 100k
+    assert caps.stop_loss_pct == 4.0
+
+
+def test_resolve_caps_store_overrides_win():
+    from tradebot.config import Settings
+    from tradebot.risk import resolve_caps
+
+    store = _StateStore(
+        {"risk_trade_pct": "0.5", "risk_daily_pct": "2", "risk_stop_pct": "1.5"}
+    )
+    settings = Settings(risk_per_trade_pct=9.9)  # env must lose to /risk
+    caps = resolve_caps(store, settings, 200_000.0)
+    assert caps.per_trade_notional == 1000.0     # 0.5% of 200k
+    assert caps.daily_max_loss == 4000.0        # 2% of 200k
+    assert caps.stop_loss_pct == 1.5
+
+
+def test_resolve_caps_zero_means_fixed_or_off():
+    from tradebot.config import Settings
+    from tradebot.risk import resolve_caps
+
+    store = _StateStore({"risk_trade_pct": "0", "risk_daily_pct": "0", "risk_stop_pct": "0"})
+    caps = resolve_caps(store, Settings(), 100_000.0)
+    assert caps.per_trade_notional == 1000.0     # back to fixed $
+    assert caps.daily_max_loss == 200.0
+    assert caps.stop_loss_pct == 0.0            # stop-loss off
