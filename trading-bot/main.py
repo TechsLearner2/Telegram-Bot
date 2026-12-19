@@ -100,6 +100,7 @@ def main() -> int:
         ("resume", handlers.cmd_resume),
         ("backtest", handlers.cmd_backtest),
         ("symbols", handlers.cmd_symbols),
+        ("watchlist", handlers.cmd_watchlist),
         ("addsym", handlers.cmd_addsym),
         ("delsym", handlers.cmd_delsym),
         ("risk", handlers.cmd_risk),
@@ -124,7 +125,7 @@ def main() -> int:
         "starting paper-trading bot (SANDBOX %s → %s, symbols=%s)",
         settings.region,
         settings.sandbox_host,
-        ",".join(settings.symbols),
+        ",".join(store.get_symbols(settings.symbols)),
     )
     application.run_polling(allowed_updates=["message"])
     return 0

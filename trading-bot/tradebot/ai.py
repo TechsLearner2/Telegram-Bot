@@ -108,9 +108,10 @@ async def build_state_block(services: SimpleNamespace) -> str:
         f"- Kill switch: {'ACTIVE (trading halted)' if store.killed else 'off'}; "
         f"market: {'OPEN' if is_market_hours() else 'closed'}"
     )
+    universe = store.get_symbols(settings.symbols)
     lines.append(
         f"- Strategy: SMA({settings.fast}/{settings.slow}) on {settings.timespan}; "
-        f"symbols: {', '.join(settings.symbols)}"
+        f"symbols: {', '.join(universe)}"
     )
     lines.append(
         f"- Risk limits: max {settings.max_positions} positions, "
@@ -118,7 +119,7 @@ async def build_state_block(services: SimpleNamespace) -> str:
         f"daily loss cap {settings.daily_max_loss:,.0f} USD"
     )
 
-    for symbol in settings.symbols:
+    for symbol in universe:
         try:
             bars = await loop.run_in_executor(
                 None,
