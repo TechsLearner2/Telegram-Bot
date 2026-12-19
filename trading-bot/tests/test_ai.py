@@ -506,3 +506,15 @@ async def test_text_message_without_tickers_has_no_on_demand_block(monkeypatch):
     update = _update(text="how is my portfolio doing today?")
     await ai.text_message(update, _context(services))
     assert "ON-DEMAND TICKER ANALYSIS" not in captured["state"]
+
+
+@pytest.mark.asyncio
+async def test_state_block_follows_runtime_universe():
+    """The AI must analyze the /addsym–/watchlist universe, not the boot list."""
+    services = _services(ai_key="sk-test")
+    services.store.set_symbols(["TSLA"])
+    block = await ai.build_state_block(services)
+    assert "symbols: TSLA" in block
+    assert "- Signal TSLA:" in block
+    assert "NVDA" not in block          # boot default is NOT in the runtime list
+    assert "MSFT" not in block

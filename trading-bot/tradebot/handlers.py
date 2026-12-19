@@ -27,6 +27,7 @@ HELP_TEXT = (
     "/log [n] — last n state changes (default 10)\n"
     "/backtest AAPL [fast] [slow] — SMA cross backtest with fees\n"
     "/symbols — active trading universe\n"
+    "/watchlist — view or SET your whole list in one message (owner)\n"
     "/risk — view/set % risk caps + stop-loss (owner)\n"
     "/stats — trading journal: win rate, expectancy, P&L\n"
     "/addsym TSLA [AMD …] · /delsym TSLA — trade ANY stock (owner)\n"
@@ -113,7 +114,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"Market: {'OPEN' if is_market_hours() else 'closed'}\n"
         f"Kill switch: {'ACTIVE 🔴 (send /resume to arm)' if killed else 'off 🟢'}\n"
         f"Strategy: SMA({settings.fast}/{settings.slow}) on {settings.timespan}\n"
-        f"Symbols: {', '.join(settings.symbols)}\n"
+        f"Symbols: {', '.join(store.get_symbols(settings.symbols))}\n"
         f"Risk: max {settings.max_positions} positions · "
         f"{settings.per_trade_notional:,.0f}/trade · daily loss cap {settings.daily_max_loss:,.0f}\n"
         f"{equity_line}\n"
@@ -331,6 +332,67 @@ async def cmd_delsym(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if missing and removed:
         msg += f" (not found: {', '.join(missing)})"
     await update.effective_message.reply_text(f"{msg}\nUniverse: {', '.join(remaining)}")
+
+
+async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: view or REPLACE the whole trading/watch universe in one message.
+
+    This is the 'my watchlist' command: every listed ticker gets signals,
+    pings, AI analysis and auto-trading (same risk caps).
+    """
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+    store = services.store
+    settings = services.settings
+    default = settings.symbols
+    active = store.get_symbols(default)
+    args = list(context.args or [])
+
+    if not args:
+        text = (
+            "👁 *Watchlist* (signals + pings + AI + auto-trading)\n"
+            f"Active: {', '.join(active)}\n"
+            f"Default: {', '.join(default)} · cap {MAX_UNIVERSE}\n\n"
+            "Set (replaces the list): `/watchlist TSLA AMD COIN …`\n"
+            "Reset: `/watchlist clear`\n"
+            "_Runtime lists reset on redeploy — set `STRATEGY_SYMBOLS` on "
+            "Render for a permanent list._"
+        )
+        return await update.effective_message.reply_text(text, parse_mode="Markdown")
+
+    if len(args) == 1 and args[0].lower() in {"clear", "reset", "default"}:
+        store.set_symbols([])
+        store.log_event("watchlist_set", "cleared -> env default")
+        return await update.effective_message.reply_text(
+            f"👁 Watchlist reset to default: {', '.join(default)}"
+        )
+
+    syms = [a.strip().upper() for a in args if a and a.strip()]
+    invalid = [s for s in syms if not _SYM_RE.match(s)]
+    if invalid:
+        return await update.effective_message.reply_text(
+            f"❌ Not valid tickers: {', '.join(invalid)} (letters, optional .A class)"
+        )
+    seen: list[str] = []
+    for sym in syms:
+        if sym not in seen:
+            seen.append(sym)
+    if len(seen) > MAX_UNIVERSE:
+        return await update.effective_message.reply_text(
+            f"❌ Watchlist cap is {MAX_UNIVERSE} tickers."
+        )
+    store.set_symbols(seen)
+    store.log_event("watchlist_set", ", ".join(seen))
+    await update.effective_message.reply_text(
+        "👁 *Watchlist set* — now watching + executing:\n"
+        f"{', '.join(seen)}\n\n"
+        "Signals, pings, the AI and auto-trades all cover this list "
+        "(same risk caps).\n"
+        "To survive redeploys, set on Render:\n"
+        f"`STRATEGY_SYMBOLS={','.join(seen)}`",
+        parse_mode="Markdown",
+    )
 
 
 def next_summary_run(now: datetime) -> datetime:

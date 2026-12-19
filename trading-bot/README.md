@@ -69,6 +69,7 @@ SQLite (events, orders, kill flag, day-start equity)
 | `/log [n]` | Last *n* state changes (default 10) |
 | `/backtest AAPL [fast] [low]` | SMA cross backtest with fees/slippage |
 | `/symbols` | active auto-trading universe |
+| `/watchlist [TSLA AMD …]` | **set your whole list in one message** (owner) — view with no args, `clear` to reset |
 | `/addsym TSLA [AMD …]` | trade **any** stock (owner; same risk caps, max 20) |
 | `/delsym TSLA` | stop auto-trading a symbol (owner) |
 | `/risk [trade\|daily\|stop <pct>]` | view/set **equity-% risk caps** + stop-loss (owner) |
@@ -119,6 +120,12 @@ Configure it with three env vars (see `.env.example`):
 
 ### Unlimited universe + AI on any ticker + pings
 
+- **Your watchlist, one command** — `/watchlist TSLA AMD COIN …` replaces the
+  whole list at once; every listed ticker gets **signals, pings, AI analysis
+  and auto-trading** (the AI state block and `/status` follow the runtime
+  list, not just the boot default). Runtime lists live in the bot's SQLite
+  state, which Render's free tier wipes on redeploy — the reply includes the
+  exact `STRATEGY_SYMBOLS=…` line to make it permanent.
 - **Auto-trading universe is runtime-editable** — `/addsym`/`/delsym` change
   what the strategy trades *live* (no redeploy); boot default stays
   `STRATEGY_SYMBOLS`. Risk caps ($1,000/trade, 3 positions, $200/day) apply

@@ -351,3 +351,71 @@ async def test_stats_empty_and_denied():
     update = _update(uid=999)
     await handlers.cmd_stats(update, _context(services))
     assert (await _reply_text(update)) == "Not authorized."
+
+
+# ── /watchlist + runtime-universe visibility ────────────────
+
+@pytest.mark.asyncio
+async def test_status_shows_runtime_universe_not_boot_default():
+    services = _services()
+    services.store.set_symbols(["TSLA", "COIN"])
+    update = _update()
+    await handlers.cmd_status(update, _context(services))
+    text = await _reply_text(update)
+    assert "Symbols: TSLA, COIN" in text
+    assert "AAPL, MSFT, NVDA" not in text
+
+
+@pytest.mark.asyncio
+async def test_watchlist_view_uses_runtime_list():
+    services = _services()
+    services.store.set_symbols(["TSLA"])
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services))
+    text = await _reply_text(update)
+    assert "Watchlist" in text
+    assert "Active: TSLA" in text
+    assert "STRATEGY_SYMBOLS" in text  # persistence guidance
+
+
+@pytest.mark.asyncio
+async def test_watchlist_set_replaces_whole_list():
+    services = _services()
+    services.store.set_symbols(["OLD"])  # pre-existing entries must be replaced
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services, ["tsla", "amd", "coIN"]))
+    text = await _reply_text(update)
+    assert "Watchlist set" in text
+    assert services.store.get_symbols(services.settings.symbols) == ("TSLA", "AMD", "COIN")
+    assert "STRATEGY_SYMBOLS=TSLA,AMD,COIN" in text  # copy-paste permanence line
+    events = [kind for _t, kind, _d in services.store.recent_events(5)]
+    assert "watchlist_set" in events
+
+
+@pytest.mark.asyncio
+async def test_watchlist_clear_resets_to_default():
+    services = _services()
+    services.store.set_symbols(["TSLA"])
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services, ["clear"]))
+    assert "reset to default" in await _reply_text(update)
+    assert services.store.get_symbols(services.settings.symbols) == (
+        "AAPL", "MSFT", "NVDA",
+    )
+
+
+@pytest.mark.asyncio
+async def test_watchlist_validation_and_denial():
+    services = _services()
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services, ["NOT A TICKER!!"]))
+    assert "Not valid tickers" in await _reply_text(update)
+
+    update = _update()
+    many = [a + b for a in "ABCDEFGH" for b in "ABCDEFGH"][:21]  # valid 2-letter tickers
+    await handlers.cmd_watchlist(update, _context(services, many))
+    assert "cap is 20" in await _reply_text(update)
+
+    update = _update(uid=999)
+    await handlers.cmd_watchlist(update, _context(services, ["TSLA"]))
+    assert (await _reply_text(update)) == "Not authorized."
