@@ -70,6 +70,7 @@ SQLite (events, orders, kill flag, day-start equity)
 | `/backtest AAPL [fast] [low]` | SMA cross backtest with fees/slippage |
 | `/symbols` | active auto-trading universe |
 | `/watchlist [TSLA AMD …]` | **set your whole list in one message** (owner) — view with no args, `clear` to reset |
+| `/watchlist webull [name]` | **import your Webull app watchlist via API** (the bot's app key/secret can read it) |
 | `/addsym TSLA [AMD …]` | trade **any** stock (owner; same risk caps, max 20) |
 | `/delsym TSLA` | stop auto-trading a symbol (owner) |
 | `/risk [trade\|daily\|stop <pct>]` | view/set **equity-% risk caps** + stop-loss (owner) |
@@ -120,6 +121,11 @@ Configure it with three env vars (see `.env.example`):
 
 ### Unlimited universe + AI on any ticker + pings
 
+- **Pull your Webull app watchlist** — `/watchlist webull` calls Webull's
+  official watchlist API with the bot's existing app credentials (same call
+  as the official SDK sample) and imports every ticker: signals, pings, AI
+  and auto-trades follow immediately. Multiple lists → the bot lists them and
+  you pick by name or number (`/watchlist webull Tech`).
 - **Your watchlist, one command** — `/watchlist TSLA AMD COIN …` replaces the
   whole list at once; every listed ticker gets **signals, pings, AI analysis
   and auto-trading** (the AI state block and `/status` follow the runtime

@@ -221,6 +221,36 @@ class WebullPaperClient:
         self._account_id = str(account_id)
         return self._account_id
 
+    def list_watchlists(self) -> list[dict]:
+        """All watchlists visible to these app credentials (official sample
+        authenticates exactly like this — app key/secret + region)."""
+        res = self._sdk["data"].watchlist.get_watchlist()
+        body = _require_ok(res, "get_watchlist")
+        rows = body if isinstance(body, list) else None
+        if rows is None and isinstance(body, dict):
+            rows = body.get("data") or body.get("list") or body.get("result")
+        if not isinstance(rows, list):
+            raise PaperTradingError(f"cannot parse watchlists from {body!r}")
+        return [row for row in rows if isinstance(row, dict)]
+
+    def watchlist_symbols(self, watchlist_id: str) -> list[str]:
+        """Tickers inside one watchlist — uppercase, order preserved."""
+        res = self._sdk["data"].watchlist.get_instruments(watchlist_id=watchlist_id)
+        body = _require_ok(res, "get_instruments")
+        rows = body if isinstance(body, list) else None
+        if rows is None and isinstance(body, dict):
+            rows = body.get("data") or body.get("list") or body.get("result")
+        if not isinstance(rows, list):
+            raise PaperTradingError(f"cannot parse watchlist instruments from {body!r}")
+        out: list[str] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol") or row.get("ticker") or "").strip().upper()
+            if sym and sym not in out:
+                out.append(sym)
+        return out
+
     def balance(self) -> float:
         """Total equity (cash + positions) of the sandbox account."""
         account_id = self.resolve_account()
