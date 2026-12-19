@@ -84,3 +84,8 @@ def test_risk_pack_env_defaults():
     assert settings.risk_per_trade_pct == 0.0   # fixed-$ mode by default
     assert settings.daily_loss_pct == 0.0
     assert settings.stop_loss_pct == 2.0        # stop-loss ON by default
+
+
+def test_max_universe_env():
+    assert load_settings(_env()).max_universe == 20
+    assert load_settings(_env(MAX_UNIVERSE="50")).max_universe == 50

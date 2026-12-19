@@ -419,3 +419,83 @@ async def test_watchlist_validation_and_denial():
     update = _update(uid=999)
     await handlers.cmd_watchlist(update, _context(services, ["TSLA"]))
     assert (await _reply_text(update)) == "Not authorized."
+
+
+# ── /watchlist webull — API import ──────────────────────────
+
+@pytest.mark.asyncio
+async def test_watchlist_webull_single_list_imports():
+    services = _services()
+    services.client.list_watchlists = lambda: [{"watchlist_id": "w1", "name": "Tech"}]
+    services.client.watchlist_symbols = lambda wl_id: ["tsla", "AMD", "BAD!", "amd"]
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    text = await _reply_text(update)
+    assert "imported from Webull" in text
+    assert "Source: Tech (3 tickers)" in text or "Source: Tech" in text
+    assert services.store.get_symbols(services.settings.symbols) == ("TSLA", "AMD")
+    assert "STRATEGY_SYMBOLS=TSLA,AMD" in text
+    events = [kind for _t, kind, _d in services.store.recent_events(5)]
+    assert "watchlist_import" in events
+
+
+@pytest.mark.asyncio
+async def test_watchlist_webull_multiple_lists_prompt_then_name_selection():
+    services = _services()
+    lists = [
+        {"watchlist_id": "w1", "name": "Tech"},
+        {"watchlist_id": "w2", "name": "Blue Chips"},
+    ]
+    services.client.list_watchlists = lambda: lists
+    services.client.watchlist_symbols = lambda wl_id: ["MSFT"] if wl_id == "w2" else ["TSLA"]
+
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    text = await _reply_text(update)
+    assert "pick one" in text
+    assert "1. Tech" in text and "2. Blue Chips" in text
+
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services, ["webull", "blue", "chips"]))
+    assert "imported from Webull" in await _reply_text(update)
+    assert services.store.get_symbols(services.settings.symbols) == ("MSFT",)
+
+
+@pytest.mark.asyncio
+async def test_watchlist_webull_api_error_and_empty():
+    services = _services()
+
+    def boom():
+        raise RuntimeError("sandbox 403")
+
+    services.client.list_watchlists = boom
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    assert "Webull watchlist API error: sandbox 403" in await _reply_text(update)
+
+    services.client.list_watchlists = lambda: []
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    assert "No Webull watchlists found" in await _reply_text(update)
+
+
+@pytest.mark.asyncio
+async def test_watchlist_webull_respects_cap_with_warning():
+    services = _services()
+    many = [a + b for a in "ABCDEFGH" for b in "ABCDEFGH"]  # 64 valid tickers
+    services.client.list_watchlists = lambda: [{"watchlist_id": "w1", "name": "Big"}]
+    services.client.watchlist_symbols = lambda wl_id: many[:25]
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    text = await _reply_text(update)
+    assert "first 20 of 25 imported" in text
+    assert len(services.store.get_symbols(services.settings.symbols)) == 20
+
+
+@pytest.mark.asyncio
+async def test_watchlist_webull_denied_for_non_owner():
+    services = _services()
+    services.client.list_watchlists = lambda: [{"watchlist_id": "w1", "name": "Tech"}]
+    update = _update(uid=999)
+    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    assert (await _reply_text(update)) == "Not authorized."

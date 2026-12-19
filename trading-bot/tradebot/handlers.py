@@ -28,6 +28,7 @@ HELP_TEXT = (
     "/backtest AAPL [fast] [slow] — SMA cross backtest with fees\n"
     "/symbols — active trading universe\n"
     "/watchlist — view or SET your whole list in one message (owner)\n"
+    "/watchlist webull [name] — import your Webull app watchlist via API\n"
     "/risk — view/set % risk caps + stop-loss (owner)\n"
     "/stats — trading journal: win rate, expectancy, P&L\n"
     "/addsym TSLA [AMD …] · /delsym TSLA — trade ANY stock (owner)\n"
@@ -252,7 +253,6 @@ async def cmd_backtest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 _SYM_RE = re.compile(r"^[A-Z]{1,6}(?:\.[A-Z])?$")
-MAX_UNIVERSE = 20
 
 
 async def cmd_symbols(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -264,7 +264,8 @@ async def cmd_symbols(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     text = (
         "📚 *Strategy universe*\n"
         f"Active: {', '.join(active)}\n"
-        f"Boot default: {', '.join(services.settings.symbols)} · cap {MAX_UNIVERSE}\n"
+        f"Boot default: {', '.join(services.settings.symbols)} · "
+        f"cap {services.settings.max_universe}\n"
         "\nThe AI analyzes *any* ticker you mention — /addsym adds a stock to "
         "*auto-trading* (same risk caps).\n"
         "Owner: `/addsym TSLA [AMD …]` · `/delsym TSLA`"
@@ -291,9 +292,10 @@ async def cmd_addsym(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     active = list(services.store.get_symbols(services.settings.symbols))
     to_add = [s for s in args if s not in active]
     dupes = [s for s in args if s in active]
-    if len(active) + len(to_add) > MAX_UNIVERSE:
+    max_universe = services.settings.max_universe
+    if len(active) + len(to_add) > max_universe:
         return await update.effective_message.reply_text(
-            f"❌ Universe cap is {MAX_UNIVERSE} symbols — /delsym some first."
+            f"❌ Universe cap is {max_universe} symbols — /delsym some first."
         )
     active.extend(to_add)
     services.store.set_symbols(active)
@@ -353,8 +355,9 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         text = (
             "👁 *Watchlist* (signals + pings + AI + auto-trading)\n"
             f"Active: {', '.join(active)}\n"
-            f"Default: {', '.join(default)} · cap {MAX_UNIVERSE}\n\n"
+            f"Default: {', '.join(default)} · cap {settings.max_universe}\n\n"
             "Set (replaces the list): `/watchlist TSLA AMD COIN …`\n"
+            "Import from your Webull app: `/watchlist webull [name]`\n"
             "Reset: `/watchlist clear`\n"
             "_Runtime lists reset on redeploy — set `STRATEGY_SYMBOLS` on "
             "Render for a permanent list._"
@@ -368,6 +371,91 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"👁 Watchlist reset to default: {', '.join(default)}"
         )
 
+    head = args[0].lower()
+    if head in {"webull", "pull", "import"}:
+        loop = asyncio.get_running_loop()
+        client = services.client
+        try:
+            watchlists = await loop.run_in_executor(None, client.list_watchlists)
+        except Exception as exc:  # noqa: BLE001 — surface the API error, never crash
+            return await update.effective_message.reply_text(
+                f"❌ Webull watchlist API error: {str(exc)[:200]}"
+            )
+        if not watchlists:
+            return await update.effective_message.reply_text(
+                "No Webull watchlists found on this account."
+            )
+
+        def _listing() -> str:
+            return "\n".join(
+                f"  {i}. {wl.get('name') or wl.get('watchlist_id') or wl.get('id')}"
+                for i, wl in enumerate(watchlists, 1)
+            )
+
+        chosen = None
+        want = " ".join(args[1:]).strip().lower()
+        if want:
+            for i, wl in enumerate(watchlists, 1):
+                name = str(wl.get("name") or "")
+                wl_id = str(wl.get("watchlist_id") or wl.get("id") or "")
+                if want in {name.lower(), str(i), wl_id}:
+                    chosen = wl
+                    break
+            if chosen is None:
+                return await update.effective_message.reply_text(
+                    f"❌ No watchlist matches '{' '.join(args[1:])}'.\n"
+                    f"I found:\n{_listing()}\n\n"
+                    "Send: /watchlist webull <name or number>"
+                )
+        elif len(watchlists) == 1:
+            chosen = watchlists[0]
+        else:
+            return await update.effective_message.reply_text(
+                f"I found {len(watchlists)} Webull watchlists — pick one:\n"
+                f"{_listing()}\n\n"
+                "Send: /watchlist webull <name or number>"
+            )
+
+        wl_name = str(chosen.get("name") or chosen.get("watchlist_id") or "watchlist")
+        wl_id = str(chosen.get("watchlist_id") or chosen.get("id") or "")
+        if not wl_id:
+            return await update.effective_message.reply_text(
+                "❌ That watchlist has no id — cannot import."
+            )
+        try:
+            symbols = await loop.run_in_executor(None, client.watchlist_symbols, wl_id)
+        except Exception as exc:  # noqa: BLE001
+            return await update.effective_message.reply_text(
+                f"❌ Webull watchlist API error: {str(exc)[:200]}"
+            )
+        clean: list[str] = []
+        for sym in symbols:
+            sym = str(sym).strip().upper()
+            if _SYM_RE.match(sym) and sym not in clean:
+                clean.append(sym)
+        if not clean:
+            return await update.effective_message.reply_text(
+                "That watchlist has no importable US tickers."
+            )
+        cap = settings.max_universe
+        total = len(clean)
+        truncated = total > cap
+        clean = clean[:cap]
+        store.set_symbols(clean)
+        store.log_event("watchlist_import", f"{wl_name}: {total} -> {len(clean)}")
+        msg = (
+            "👁 *Watchlist imported from Webull*\n"
+            f"Source: {wl_name} ({total} tickers)\n"
+            f"Now watching + executing: {', '.join(clean)}"
+        )
+        if truncated:
+            msg += f"\n⚠️ Cap {cap} — first {cap} of {total} imported."
+        msg += (
+            "\n\nSignals, pings, AI and auto-trades cover this list.\n"
+            f"To survive redeploys: `STRATEGY_SYMBOLS={','.join(clean)}`"
+        )
+        return await update.effective_message.reply_text(msg, parse_mode="Markdown")
+
     syms = [a.strip().upper() for a in args if a and a.strip()]
     invalid = [s for s in syms if not _SYM_RE.match(s)]
     if invalid:
@@ -378,9 +466,9 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     for sym in syms:
         if sym not in seen:
             seen.append(sym)
-    if len(seen) > MAX_UNIVERSE:
+    if len(seen) > settings.max_universe:
         return await update.effective_message.reply_text(
-            f"❌ Watchlist cap is {MAX_UNIVERSE} tickers."
+            f"❌ Watchlist cap is {settings.max_universe} tickers."
         )
     store.set_symbols(seen)
     store.log_event("watchlist_set", ", ".join(seen))

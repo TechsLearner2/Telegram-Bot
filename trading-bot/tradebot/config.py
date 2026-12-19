@@ -83,6 +83,7 @@ class Settings:
     risk_per_trade_pct: float = 0.0
     daily_loss_pct: float = 0.0
     stop_loss_pct: float = 2.0  # per-position hard stop; 0 = off
+    max_universe: int = 20      # symbols the strategy may watch/trade
     poll_seconds: int = 60
     fee_bps: float = 10.0
     slippage_bps: float = 5.0
@@ -147,6 +148,7 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
     risk_per_trade_pct = _env_float(env, "RISK_PER_TRADE_PCT", 0.0)
     daily_loss_pct = _env_float(env, "DAILY_LOSS_PCT", 0.0)
     stop_loss_pct = _env_float(env, "STOP_LOSS_PCT", 2.0)
+    max_universe = max(1, _env_int(env, "MAX_UNIVERSE", 20))
     if (
         per_trade_notional <= 0
         or max_positions < 1
@@ -176,6 +178,7 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
         risk_per_trade_pct=risk_per_trade_pct,
         daily_loss_pct=daily_loss_pct,
         stop_loss_pct=stop_loss_pct,
+        max_universe=max_universe,
         poll_seconds=max(15, _env_int(env, "TRADE_POLL_SECONDS", 60)),
         fee_bps=_env_float(env, "BACKTEST_FEE_BPS", 10.0),
         slippage_bps=_env_float(env, "BACKTEST_SLIPPAGE_BPS", 5.0),

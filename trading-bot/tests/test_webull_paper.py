@@ -294,3 +294,67 @@ def test_parse_balance_garbage_still_raises():
     for bad in (None, [1, 2], "1000", {"foo": "bar"}, {"totalAsset": "not-a-number"}):
         with pytest.raises(PaperTradingError):
             parse_balance(bad)
+
+
+# ── watchlist API (official app-key auth) ───────────────────
+
+class FakeWatchlist:
+    def __init__(self, lists_body, instruments_body):
+        self.lists_body = lists_body
+        self.instruments_body = instruments_body
+
+    def get_watchlist(self):
+        return FakeRes(200, self.lists_body)
+
+    def get_instruments(self, watchlist_id):
+        return FakeRes(200, self.instruments_body)
+
+
+def _wl_client(lists_body, instruments_body=None, status=200):
+    from types import SimpleNamespace
+
+    class _WL:
+        def get_watchlist(self):
+            return FakeRes(status, lists_body)
+
+        def get_instruments(self, watchlist_id):
+            return FakeRes(status, instruments_body or [])
+
+    return WebullPaperClient(_settings(), sdk={"data": SimpleNamespace(watchlist=_WL())})
+
+
+def test_list_watchlists_parses_list_and_wrapped_shapes():
+    client = _wl_client([{"watchlist_id": "w1", "name": "Tech"}])
+    assert client.list_watchlists() == [{"watchlist_id": "w1", "name": "Tech"}]
+
+    client = _wl_client({"data": [{"watchlist_id": "w2", "name": "Blue"}]})
+    assert client.list_watchlists() == [{"watchlist_id": "w2", "name": "Blue"}]
+
+
+def test_watchlist_symbols_extracts_uppercase_and_dedupes():
+    instruments = [
+        {"symbol": "tsla"},
+        {"symbol": "TSLA"},
+        {"symbol": "AMD", "name": "Advanced Micro"},
+        {"ticker": "coIN"},
+        {"name": "row without a symbol"},
+        "not-a-dict",
+    ]
+    client = _wl_client([], instruments)
+    assert client.watchlist_symbols("w1") == ["TSLA", "AMD", "COIN"]
+
+
+def test_watchlist_api_http_error_raises():
+    import pytest
+
+    client = _wl_client({"msg": "nope"}, status=500)
+    with pytest.raises(PaperTradingError, match="get_watchlist failed"):
+        client.list_watchlists()
+
+
+def test_watchlist_garbage_body_raises():
+    import pytest
+
+    client = _wl_client("unexpected-shape")
+    with pytest.raises(PaperTradingError, match="cannot parse watchlists"):
+        client.list_watchlists()
