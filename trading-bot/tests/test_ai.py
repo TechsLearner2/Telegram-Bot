@@ -124,7 +124,7 @@ async def test_success_forwards_answer_and_live_state(monkeypatch):
     assert "LIVE STATE" in state
     assert "10,000.00" in state
     assert "AAPL x3" in state
-    assert "SMA(20/50)" in state
+    assert "EMA(9/21) pullback" in state
     assert "Signal AAPL:" in state
     assert "Kill switch: off" in state
     assert "[boot]" in state
@@ -229,7 +229,7 @@ def test_system_prompt_hard_rule_is_advisory_only():
 def test_trading_brain_is_loaded_and_bounded():
     brain = ai.trading_brain()
     assert brain, "TRADING_BRAIN.md must load"
-    assert "SMA crossover" in brain
+    assert "EMA(9/21) pullback" in brain
     assert "whipsaw" in brain
     assert "expectancy" in brain
     assert len(brain) <= ai._BRAIN_CAP

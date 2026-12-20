@@ -1,12 +1,13 @@
-"""Trading strategies: explicit, boring, testable rules.
+"""Trading strategy: the EMA(9/21) pullback — explicit, boring, testable rules.
 
-The bot is NOT restricted to one strategy — the owner switches live with
-/strategy <name> (store key `strategy`; env STRATEGY is the boot default):
+The bot trades ONE live rule (visible via /strategy):
 
-  sma_cross     SMA(fast/slow) crossover — momentum (default)
   ema_pullback  EMA(9/21) pullback — buy dips in uptrends, exit on breaks
 
-Sizing and caps live in risk.py — this module only decides direction.
+SMA crossover was removed from live trading at the owner's request; the
+SMA helpers (`sma`, `generate_signal`) remain ONLY for the /backtest
+analysis command. Sizing and caps live in risk.py — this module only
+decides direction.
 """
 from __future__ import annotations
 
@@ -99,13 +100,9 @@ def ema_pullback_signal(closes: list[float], fast: int = 9, slow: int = 21) -> S
 
 # ── registry: resolve / describe / dispatch ─────────────────
 
-DEFAULT_STRATEGY = "sma_cross"
+DEFAULT_STRATEGY = "ema_pullback"
 
 STRATEGY_ALIASES = {
-    "sma": "sma_cross",
-    "sma_cross": "sma_cross",
-    "sma2050": "sma_cross",
-    "cross": "sma_cross",
     "ema": "ema_pullback",
     "ema921": "ema_pullback",
     "ema_pullback": "ema_pullback",
@@ -114,7 +111,11 @@ STRATEGY_ALIASES = {
 
 
 def normalize_strategy(raw: str | None) -> str:
-    """Alias → canonical name; anything unknown falls back to the default."""
+    """Alias → canonical name.
+
+    Anything unknown — including legacy `sma_cross` values left in the
+    store/env from before the SMA removal — falls back to the default.
+    """
     return STRATEGY_ALIASES.get((raw or "").strip().lower(), DEFAULT_STRATEGY)
 
 
@@ -125,20 +126,23 @@ def resolve_strategy(store, settings) -> str:
 
 
 def strategy_label(name: str, settings) -> str:
-    if name == "ema_pullback":
-        return "EMA(9/21) pullback"
-    return f"SMA({settings.fast}/{settings.slow})"
+    """Display label for the active strategy.
+
+    EMA(9/21) is the only live rule; `name`/`settings` stay in the
+    signature for call-site stability and future strategies.
+    """
+    return "EMA(9/21) pullback"
 
 
 def signal_param_names(name: str, settings) -> tuple[str, str]:
     """(fast, slow) display names for a Signal's MA values."""
-    if name == "ema_pullback":
-        return "EMA9", "EMA21"
-    return f"SMA{settings.fast}", f"SMA{settings.slow}"
+    return "EMA9", "EMA21"
 
 
 def generate_for(name: str, closes: list[float], settings) -> Signal:
-    """Dispatch to the active strategy's signal function."""
-    if name == "ema_pullback":
-        return ema_pullback_signal(closes)  # fixed 9/21 — its own identity
-    return generate_signal(closes, settings.fast, settings.slow)
+    """Signal for the active strategy — EMA(9/21), the only live rule.
+
+    `name` is accepted for call-site clarity; legacy values (sma_cross)
+    normalize to ema_pullback in resolve_strategy before reaching here.
+    """
+    return ema_pullback_signal(closes)

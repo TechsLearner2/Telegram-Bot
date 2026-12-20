@@ -47,17 +47,22 @@ licensed financial advice.
 - False-breakout anatomy: price pierces a level, fails to hold, and reverses
   — trap moves sweep pending stops before the real move.
 
-## 3. This bot's strategy — SMA crossover — deep mechanics
+## 3. This bot's strategy — EMA(9/21) pullback — deep mechanics
 
-- Rules: BUY when fast SMA(20) crosses **above** slow SMA(50); SELL when it
-  crosses **below**. Entry on momentum confirmation, exit on momentum loss.
-- Why it works: in **trending** regimes it rides the meat of the move with
-  no discretionary interference.
+- Rules: BUY when the trend is up (EMA9 above EMA21) AND price dips to
+  the fast EMA (the pullback) AND reclaims it (the bounce); SELL when
+  price closes below EMA21, or EMA9 crosses below EMA21 (death cross).
+  Exits are checked first — safety direction always wins.
+- Why it works: in **trending** regimes it buys the dip inside momentum
+  at a better price than a cross entry, with no discretionary
+  interference.
 - Why it fails: in **choppy/range-bound** markets it whipsaws — repeated
-  small losses from crossing back and forth ("death by a thousand cuts").
-  This is the strategy's #1 weakness and always worth stating first.
-- Lag: both SMAs are averages of past prices; a cross happens AFTER the
-  turn begins. Fast(20) on hourly bars ≈ half a trading day of delay.
+  small losses from fake bounces that fade back below the fast EMA
+  ("death by a thousand cuts"). This is the strategy's #1 weakness and
+  always worth stating first.
+- Lag: both EMAs are averages of past prices; the bounce is only
+  confirmed after the reclaim bar closes. EMA9 on hourly bars ≈ most of
+  a trading session of context.
 - Regime dependence: expect long losing streaks in consolidation; the edge
   is statistical over many trades, not per-trade certainty.
 - Timeframe effects: M60 = intraday noise higher, signals more frequent;

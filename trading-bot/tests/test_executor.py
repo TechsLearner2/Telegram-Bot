@@ -11,10 +11,10 @@ NY = ZoneInfo("America/New_York")
 WED_NOON = datetime(2026, 12, 16, 12, 0, tzinfo=NY)    # Wednesday
 SAT_NOON = datetime(2026, 12, 19, 12, 0, tzinfo=NY)    # Saturday
 
-# Hand-computed with fast=2, slow=3 (see test_strategy). The executor acts on
-# the FINAL signal, so each series ends exactly on its crossing bar.
-BUY_SERIES = [10.0, 10.0, 10.0, 10.0, 5.0, 5.0, 20.0]   # BUY @ 20 (i=6)
-SELL_SERIES = [10.0, 10.0, 10.0, 10.0, 5.0]             # SELL @ 5 (i=4)
+# EMA(9/21) pullback fixtures (the only live strategy; see test_strategy):
+# flat base -> rally -> dip below EMA9 -> reclaim = BUY; long base -> break = SELL.
+BUY_SERIES = [100.0] * 30 + [101, 102, 103, 104, 105, 96.0, 102.0]  # BUY @ 102
+SELL_SERIES = [100.0] * 30 + [95.0, 90.0]                          # SELL @ 90
 
 
 def _bars(closes):
@@ -130,7 +130,7 @@ async def test_buy_flow_previews_then_places_and_logs():
     order = client.placed[0][0]
     assert order["side"] == "BUY"
     assert order["symbol"] == "AAPL"
-    assert order["quantity"] == "50"          # 1000 notional / 20 price
+    assert order["quantity"] == "9"           # 1000 notional / 102 price
     assert order["order_type"] == "LIMIT"
 
     row = store._conn.execute("SELECT status, side FROM orders").fetchone()
@@ -295,7 +295,7 @@ async def test_signal_ping_fires_once_per_change_and_entry_recorded():
 
     ex.notifier = notifier
     await ex.cycle()                     # HOLD → BUY: signal ping + trade ping
-    assert float(store.get_state("entry_price_AAPL")) == 20.0
+    assert float(store.get_state("entry_price_AAPL")) == 102.0
     client._positions = {"AAPL": 3.0}    # now holding
     await ex.cycle()                     # BUY again: no new signal ping
 
@@ -309,7 +309,8 @@ async def test_signal_ping_fires_once_per_change_and_entry_recorded():
 async def test_stop_loss_exits_and_pings():
     store = Store(":memory:")
     store.set_state("entry_price_AAPL", "30.0")           # entry far above market
-    client = FakeClient(closes=BUY_SERIES, equity=10_000.0, positions={"AAPL": 3.0})
+    # low-price series: stop = 29.40, last close 29 < stop → STOP-LOSS fires
+    client = FakeClient(closes=[30.0, 29.0], equity=10_000.0, positions={"AAPL": 3.0})
     ex = _executor(_settings(), client, store)            # default stop 2% → 29.40
     pings: list[str] = []
 
@@ -372,10 +373,10 @@ async def test_error_ping_fires_then_throttles():
 
 
 @pytest.mark.asyncio
-async def test_strategy_switch_reannounces_and_dispatches():
-    """Owner switches strategy → memory cleared, new rules govern next cycle."""
+async def test_default_strategy_is_ema_and_legacy_store_migrates():
+    """EMA(9/21) is the only live rule; stale sma_cross values normalize."""
     store = Store(":memory:")
-    client = FakeClient(closes=BUY_SERIES)          # short series: EMA HOLDs
+    client = FakeClient(closes=BUY_SERIES, equity=10_000.0)
     ex = _executor(_settings(), client, store)
     pings: list[str] = []
 
@@ -383,16 +384,18 @@ async def test_strategy_switch_reannounces_and_dispatches():
         pings.append(text)
 
     ex.notifier = notifier
-    await ex.cycle()                                # default sma_cross → BUY
+    await ex.cycle()                                # default ema_pullback → BUY
     signal_pings = [p for p in pings if p.startswith("📈 SIGNAL")]
     assert len(signal_pings) == 1 and "BUY AAPL" in signal_pings[0]
-    assert ex._active_strategy == "sma_cross"
+    assert ex._active_strategy == "ema_pullback"
     assert ex._last_signal.get("AAPL") == "BUY"
 
-    store.set_state("strategy", "ema_pullback")
-    await ex.cycle()                                # switch takes effect live
-    assert ex._active_strategy == "ema_pullback"
-    # _last_signal cleared then re-primed under the new rules (HOLD — short data)
-    assert ex._last_signal.get("AAPL") == "HOLD"
-    assert len(client.placed) == 1                  # no re-buy: EMA says HOLD
+    # Legacy value left over from before the SMA removal: migrates to EMA,
+    # same rules → no re-announce, no duplicate entry while holding.
+    client._positions = {"AAPL": 3.0}
+    store.set_state("strategy", "sma_cross")
+    await ex.cycle()
+    assert ex._active_strategy == "ema_pullback"     # normalized, not sma
+    assert ex._last_signal.get("AAPL") == "BUY"      # re-primed under EMA
+    assert len(client.placed) == 1                   # no duplicate entry
     assert len([p for p in pings if p.startswith("📈 SIGNAL")]) == 1
