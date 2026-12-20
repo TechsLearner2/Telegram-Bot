@@ -17,7 +17,7 @@ Telegram (/status /positions /kill /backtest …)
         │
         ▼
 tradebot.executor  ── every TRADE_POLL_SECONDS, US market hours only:
-   bars → SMA(fast/slow) cross → risk checks → preview order → place order
+   bars → strategy signal (EMA 9/21) → risk checks → preview order → place order
         │
         ▼
 Webull OpenAPI sandbox (api.sandbox.webull.com / my-api.uat.webullbroker.com)
@@ -25,7 +25,7 @@ Webull OpenAPI sandbox (api.sandbox.webull.com / my-api.uat.webullbroker.com)
 SQLite (events, orders, kill flag, day-start equity)
 ```
 
-* **Strategy** — SMA(20/50) crossover on hourly bars, long-only, explicit
+* **Strategy** — EMA(9/21) pullback on hourly bars, long-only, explicit
   entry/exit rules (`tradebot/strategy.py`).
 * **Risk guardrails** (`tradebot/risk.py`) — kill switch, max concurrent
   positions, per-trade notional sizing, daily loss cap vs day-start equity,
@@ -73,7 +73,7 @@ SQLite (events, orders, kill flag, day-start equity)
 | `/watchlist webull [name]` | **import your Webull app watchlist via API** — US UAT data only: non-US/OTC tickers in the list error out (bot suggests a US-only list or manual set) |
 | `/addsym TSLA [AMD …]` | trade **any** stock (owner; same risk caps, max 20) |
 | `/delsym TSLA` | stop auto-trading a symbol (owner) |
-| `/strategy [sma\|ema921]` | view/switch the active strategy live (owner) — SMA(20/50) cross or EMA(9/21) pullback |
+| `/strategy [ema921]` | view/confirm the live strategy (owner) — EMA(9/21) pullback, the only rule |
 | `/risk [trade\|daily\|stop <pct>]` | view/set **equity-% risk caps** + stop-loss (owner) |
 | `/stats` | trading journal: win rate, expectancy, realized P&L, open lots |
 | *(any message)* | AI advisor replies with **live-state analysis** + trained knowledge — advisory only, never executes |
@@ -86,7 +86,7 @@ Only `TRADE_OWNER_ID` is obeyed; everyone else gets "Not authorized."
 ### AI advisor — plain messages (no command)
 
 Just **send the bot a message**: it answers with a live snapshot (equity,
-daily P&L, positions, current SMA signals per symbol, kill-switch state,
+daily P&L, positions, current signals per symbol, kill-switch state,
 recent event log) **plus a trained trading knowledge base**
 (`TRADING_BRAIN.md` — market structure, TA, strategy mechanics, risk
 management, backtest literacy, behavioral finance) to an OpenRouter-
@@ -106,19 +106,23 @@ Configure it with three env vars (see `.env.example`):
 | `RENDER_API_KEY` | *(empty = off)* | Render API key (Account Settings → API Keys) enables **auto-persist** of universe changes |
 | `RENDER_SERVICE_ID` | *(empty = off)* | your service id from the Render dashboard URL (`svc-…`) |
 
-### Multiple strategies — follow your command
+### One rule — EMA(9/21) pullback (SMA removed)
 
-The bot is **not restricted to one strategy**. Switch live, owner-only:
+The bot trades a **single live strategy** (SMA crossover was removed at
+the owner's request):
 
-- **`/strategy sma`** — SMA(20/50) cross on M60 (momentum; default)
-- **`/strategy ema921`** — EMA(9/21) pullback: BUY a bounce off the fast EMA
-  in an uptrend, SELL on trend break (close < EMA21) or the death cross
+- **EMA(9/21) pullback** — BUY a bounce off EMA9 in an uptrend
+  (EMA9 > EMA21, dip to the fast EMA, reclaim); SELL on close < EMA21 or
+  the EMA9×EMA21 death cross.
 
-The active strategy drives the executor, every signal ping, and the AI's
-state block (labels update: `EMA9=…` vs `SMA20=…`). Applied from the next
-cycle; existing positions follow the new strategy's exits. Persisted via
-`STRATEGY` (env + Render auto-sync when configured). Backtest stays SMA
-(`fast`/`slow` args).
+`/strategy` shows the active rule; `/strategy ema921` re-applies it
+(owner-only). It drives the executor, every signal ping, and the AI's
+state block (`EMA9=…, EMA21=…` params, `EMA(9/21) pullback` label).
+Applied from the next cycle; existing positions follow the rule's exits.
+Persisted via `STRATEGY` (env + Render auto-sync when configured);
+legacy `STRATEGY=sma_cross` values normalize to EMA automatically.
+`/backtest` still runs an SMA cross simulation as a historical analysis
+tool (its own `fast`/`slow` args) — it is not the live rule.
 
 ### Safety & risk pack
 
@@ -132,7 +136,7 @@ cycle; existing positions follow the new strategy's exits. Persisted via
   equity (auto-fits any account balance); `/risk daily 2` the daily cap;
   `0` falls back to the fixed $ values
 - **Stop-loss** — hard % exit from your recorded entry (default 2%,
-  `/risk stop 1.5`, `0` = off) with a 🛑 ping — independent of the SMA cross
+  `/risk stop 1.5`, `0` = off) with a 🛑 ping — independent of the strategy rules
 - **`/stats` journal** — FIFO-matched win rate, avg win/loss, expectancy,
   best/worst, open lots — straight from the order log
 
@@ -160,7 +164,7 @@ cycle; existing positions follow the new strategy's exits. Persisted via
   unchanged to every symbol.
 - **The AI analyzes any ticker you mention** — write `$NVDA`, "analyze TSLA",
   or any uppercase ticker and the bot fetches that stock's live sandbox bars
-  and SMA signals and folds them into the answer (up to 4 per message).
+  and strategy signals and folds them into the answer (up to 4 per message).
 - **Pings (DMs to the owner):**
   - 🔔 every **submitted paper order** — `PAPER TRADE: BUY AAPL x3 @ 250.10`
   - 📊 **daily summary at 16:10 New York** (after the US close) — equity,

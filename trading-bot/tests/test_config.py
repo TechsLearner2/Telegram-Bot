@@ -102,8 +102,9 @@ def test_render_sync_env_parsing():
 
 def test_strategy_env_parsing():
     settings = load_settings(_env())
-    assert settings.strategy == "sma_cross"                    # default
+    assert settings.strategy == "ema_pullback"                 # default (EMA 9/21)
     settings = load_settings(_env(STRATEGY="EMA921"))
-    assert settings.strategy == "ema921"                       # lowercased
-    settings = load_settings(_env(STRATEGY="sma"))
-    assert settings.strategy == "sma"
+    assert settings.strategy == "ema921"                       # lowercased raw
+    # legacy values pass through config raw; resolve_strategy normalizes them
+    settings = load_settings(_env(STRATEGY="sma_cross"))
+    assert settings.strategy == "sma_cross"

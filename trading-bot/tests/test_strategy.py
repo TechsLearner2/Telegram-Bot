@@ -113,50 +113,59 @@ class _StateStore:
 
 
 def _ssettings(**over):
-    base = dict(fast=20, slow=50, strategy="sma_cross")
+    base = dict(fast=20, slow=50, strategy="ema_pullback")
     base.update(over)
     return SimpleNamespace(**base)
 
 
 def test_normalize_strategy_aliases_and_unknown():
-    assert normalize_strategy("sma") == "sma_cross"
-    assert normalize_strategy("SMA2050") == "sma_cross"
     assert normalize_strategy("ema921") == "ema_pullback"
+    assert normalize_strategy("EMA") == "ema_pullback"
     assert normalize_strategy("PULLBACK") == "ema_pullback"
+    # legacy/unknown values (incl. the removed sma_cross) → the default
+    assert normalize_strategy("sma_cross") == DEFAULT_STRATEGY
+    assert normalize_strategy("sma") == DEFAULT_STRATEGY
     assert normalize_strategy("frobnicate") == DEFAULT_STRATEGY
     assert normalize_strategy(None) == DEFAULT_STRATEGY
+    assert DEFAULT_STRATEGY == "ema_pullback"
 
 
-def test_resolve_strategy_precedence():
+def test_resolve_strategy_precedence_and_legacy_migration():
     settings = _ssettings()
-    assert resolve_strategy(_StateStore(None), settings) == "sma_cross"   # default
+    assert resolve_strategy(_StateStore(None), settings) == "ema_pullback"  # default
     assert resolve_strategy(_StateStore("ema921"), settings) == "ema_pullback"
     # env boot value when store has nothing
     assert resolve_strategy(
         _StateStore(None), _ssettings(strategy="ema_pullback")
     ) == "ema_pullback"
-    # store wins over env
+    # store wins over env (both normalize to the one live rule)
     assert resolve_strategy(
-        _StateStore("sma"), _ssettings(strategy="ema_pullback")
-    ) == "sma_cross"
+        _StateStore("pullback"), _ssettings(strategy="ema")
+    ) == "ema_pullback"
+    # legacy sma_cross left in store or env migrates to the live rule
+    assert resolve_strategy(
+        _StateStore("sma_cross"), _ssettings(strategy="sma_cross")
+    ) == "ema_pullback"
 
 
 def test_strategy_label_and_param_names():
     settings = _ssettings()
-    assert strategy_label("sma_cross", settings) == "SMA(20/50)"
     assert strategy_label("ema_pullback", settings) == "EMA(9/21) pullback"
-    assert signal_param_names("sma_cross", settings) == ("SMA20", "SMA50")
+    assert strategy_label("sma_cross", settings) == "EMA(9/21) pullback"  # legacy name
     assert signal_param_names("ema_pullback", settings) == ("EMA9", "EMA21")
+    assert signal_param_names("sma_cross", settings) == ("EMA9", "EMA21")  # legacy name
 
 
-def test_generate_for_dispatches_by_name():
+def test_generate_for_always_dispatches_to_ema():
     settings = _ssettings(fast=2, slow=3)
-    closes = [10.0, 10.0, 10.0, 10.0, 5.0, 5.0, 20.0]
-    sma_sig = generate_for("sma_cross", closes, settings)
-    assert sma_sig == generate_signal(closes, 2, 3)
-    ema_sig = generate_for("ema_pullback", [100.0] * 40, settings)
-    assert ema_sig == ema_pullback_signal([100.0] * 40)
-    assert ema_sig.action == HOLD
-    # aliases are canonicalized before dispatch
+    closes = [100.0] * 40
+    assert generate_for("ema_pullback", closes, settings) == ema_pullback_signal(closes)
+    # legacy names are accepted at the call site but run the one live rule
+    assert generate_for("sma_cross", closes, settings) == ema_pullback_signal(closes)
+    assert generate_for("ema_pullback", closes, settings).action == HOLD
+    # the SMA generator remains for /backtest only
+    sma_closes = [10.0, 10.0, 10.0, 10.0, 5.0, 5.0, 20.0]
+    assert generate_signal(sma_closes, 2, 3).action == BUY
     assert normalize_strategy("ema") == "ema_pullback"
     assert "ema_pullback" in STRATEGY_ALIASES
+    assert "sma_cross" not in STRATEGY_ALIASES

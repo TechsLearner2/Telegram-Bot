@@ -40,7 +40,7 @@ class Client:
         return []
 
     def bars(self, symbol, timespan, count):
-        # 80-bar wave — enough for the default SMA(20/50) backtest
+        # 80-bar wave — enough for the SMA(20/50) backtest + EMA(9/21) signals
         closes = [100.0 - i for i in range(40)] + [60.0 + i for i in range(40)]
         return [
             {"time": i, "open": c, "high": c, "low": c, "close": c, "volume": 1}
@@ -88,7 +88,7 @@ async def test_status_reports_sandbox_and_kill_state():
     text = await _reply_text(update)
     assert "SANDBOX" in text
     assert "Kill switch: 'off" not in text and "Kill switch: off" in text
-    assert "SMA(20/50)" in text
+    assert "EMA(9/21) pullback" in text
     assert "AAPL" in text
 
 
@@ -669,8 +669,9 @@ async def test_strategy_view_shows_active_and_options():
     await handlers.cmd_strategy(update, _context(services))
     text = await _reply_text(update)
     assert "Active strategy" in text
-    assert "SMA(20/50)" in text                    # default label
+    assert "EMA(9/21) pullback" in text            # the one live rule
     assert "/strategy ema921" in text
+    assert "/strategy sma" not in text             # SMA removed from options
 
 
 @pytest.mark.asyncio
@@ -689,22 +690,26 @@ async def test_strategy_switch_ema921_applies_live():
     update2 = _update()
     await handlers.cmd_strategy(update2, _context(services))
     text2 = await _reply_text(update2)
-    assert "Current: EMA(9/21) pullback" in text2   # active label switched
-    assert "Current: SMA(20/50)" not in text2
+    assert "Current: EMA(9/21) pullback" in text2   # active label shown
+    assert "SMA(20/50)" not in text2               # never claimed again
 
 
 @pytest.mark.asyncio
 async def test_strategy_alias_and_unknown_input():
     services = _services()
     update = _update()
-    await handlers.cmd_strategy(update, _context(services, ["sma"]))
-    assert services.store.get_state("strategy") == "sma_cross"
+    await handlers.cmd_strategy(update, _context(services, ["pullback"]))
+    assert services.store.get_state("strategy") == "ema_pullback"
 
     update2 = _update()
     await handlers.cmd_strategy(update2, _context(services, ["frobnicate"]))
     text = await _reply_text(update2)
     assert "Unknown strategy" in text
-    assert services.store.get_state("strategy") == "sma_cross"  # unchanged
+    # legacy sma input is rejected too — SMA is no longer a strategy
+    update3 = _update()
+    await handlers.cmd_strategy(update3, _context(services, ["sma"]))
+    assert "Unknown strategy" in await _reply_text(update3)
+    assert services.store.get_state("strategy") == "ema_pullback"  # unchanged
 
 
 @pytest.mark.asyncio

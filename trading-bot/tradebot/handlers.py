@@ -32,7 +32,7 @@ HELP_TEXT = (
     "/symbols — active trading universe\n"
     "/watchlist — view or SET your whole list in one message (owner)\n"
     "/watchlist webull [name] — import your Webull app watchlist via API\n"
-    "/strategy [sma|ema921] — view/switch the active strategy (owner)\n"
+    "/strategy [ema921] — view/confirm the live strategy (owner)\n"
     "/risk — view/set % risk caps + stop-loss (owner)\n"
     "/stats — trading journal: win rate, expectancy, P&L\n"
     "/addsym TSLA [AMD …] · /delsym TSLA — trade ANY stock (owner)\n"
@@ -118,7 +118,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"Mode: SANDBOX ({settings.region} · {settings.sandbox_host})\n"
         f"Market: {'OPEN' if is_market_hours() else 'closed'}\n"
         f"Kill switch: {'ACTIVE 🔴 (send /resume to arm)' if killed else 'off 🟢'}\n"
-        f"Strategy: SMA({settings.fast}/{settings.slow}) on {settings.timespan}\n"
+        f"Strategy: {strategy_label(resolve_strategy(store, settings), settings)} "
+        f"on {settings.timespan}\n"
         f"Symbols: {', '.join(store.get_symbols(settings.symbols))}\n"
         f"Risk: max {settings.max_positions} positions · "
         f"{settings.per_trade_notional:,.0f}/trade · daily loss cap {settings.daily_max_loss:,.0f}\n"
@@ -750,7 +751,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_strategy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner: view or switch the active strategy — the bot follows it live."""
+    """Owner: view or re-apply the active strategy (EMA 9/21 — the only rule)."""
     services = _services(context)
     if not _authorized(update, services):
         return await _deny(update)
@@ -763,36 +764,30 @@ async def cmd_strategy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         text = (
             "🧪 *Active strategy*\n"
             f"Current: {strategy_label(active, settings)}\n\n"
-            "*Available:*\n"
-            "• `/strategy sma` — SMA(20/50) cross (momentum)\n"
-            "• `/strategy ema921` — EMA(9/21) pullback "
-            "(buy dips in uptrends, exit on breaks)\n\n"
-            "Switch: `/strategy <name>` — applies from the next cycle; "
-            "existing positions follow the new strategy's exits."
+            "*The rule:*\n"
+            "• BUY — bounce off EMA9 in an uptrend "
+            "(EMA9 > EMA21, dip to the fast EMA, reclaim)\n"
+            "• SELL — close < EMA21, or EMA9 crosses below EMA21\n\n"
+            "Re-apply: `/strategy ema921` — applies from the next cycle; "
+            "existing positions follow the rule's exits."
         )
         return await update.effective_message.reply_text(text, parse_mode="Markdown")
 
     key = args[0].strip().lower()
     if key not in STRATEGY_ALIASES:
         return await update.effective_message.reply_text(
-            f"❌ Unknown strategy '{args[0]}'. Try: /strategy sma · /strategy ema921"
+            f"❌ Unknown strategy '{args[0]}'. Try: /strategy ema921"
         )
     name = STRATEGY_ALIASES[key]
     store.set_state("strategy", name)
     store.log_event("strategy_set", strategy_label(name, settings))
     sync = await sync_render_env_value(services, "STRATEGY", name)
-    msg = f"✅ Strategy set — the bot now follows: {strategy_label(name, settings)}"
-    if name == "ema_pullback":
-        msg += (
-            "\nBUY: bounce off EMA9 in an uptrend · "
-            "SELL: close < EMA21 or EMA9 crosses below EMA21"
-        )
-    else:
-        msg += (
-            f"\nBUY/SELL on SMA{settings.fast}×SMA{settings.slow} crosses "
-            f"on {settings.timespan}"
-        )
-    msg += "\nExisting positions follow the new strategy's exits."
+    msg = (
+        f"✅ Strategy set — the bot now follows: {strategy_label(name, settings)}\n"
+        "BUY: bounce off EMA9 in an uptrend · "
+        "SELL: close < EMA21 or EMA9 crosses below EMA21\n"
+        "Existing positions follow the new strategy's exits."
+    )
     if sync:
         msg += f"\n{sync}"
     await update.effective_message.reply_text(msg)
