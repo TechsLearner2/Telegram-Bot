@@ -369,3 +369,30 @@ async def test_error_ping_fires_then_throttles():
     assert len(pings) == 2
     assert "boom one" in pings[0] and "boom three" in pings[1]
     assert "Strategy error" in pings[0]
+
+
+@pytest.mark.asyncio
+async def test_strategy_switch_reannounces_and_dispatches():
+    """Owner switches strategy → memory cleared, new rules govern next cycle."""
+    store = Store(":memory:")
+    client = FakeClient(closes=BUY_SERIES)          # short series: EMA HOLDs
+    ex = _executor(_settings(), client, store)
+    pings: list[str] = []
+
+    async def notifier(text: str) -> None:
+        pings.append(text)
+
+    ex.notifier = notifier
+    await ex.cycle()                                # default sma_cross → BUY
+    signal_pings = [p for p in pings if p.startswith("📈 SIGNAL")]
+    assert len(signal_pings) == 1 and "BUY AAPL" in signal_pings[0]
+    assert ex._active_strategy == "sma_cross"
+    assert ex._last_signal.get("AAPL") == "BUY"
+
+    store.set_state("strategy", "ema_pullback")
+    await ex.cycle()                                # switch takes effect live
+    assert ex._active_strategy == "ema_pullback"
+    # _last_signal cleared then re-primed under the new rules (HOLD — short data)
+    assert ex._last_signal.get("AAPL") == "HOLD"
+    assert len(client.placed) == 1                  # no re-buy: EMA says HOLD
+    assert len([p for p in pings if p.startswith("📈 SIGNAL")]) == 1

@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from .config import Settings
 from .risk import check_entry, check_exit, resolve_caps
 from .store import Store
-from .strategy import BUY, SELL, generate_signal
+from .strategy import BUY, SELL, generate_for, resolve_strategy
 from .webull_paper import WebullPaperClient, build_order
 
 logger = logging.getLogger("tradebot.executor")
@@ -55,6 +55,7 @@ class TradingExecutor:
         self.notifier = None
         self._last_signal: dict[str, str] = {}
         self._last_error_ping: float | None = None
+        self._active_strategy: str | None = None
 
     def stop(self) -> None:
         self._stop.set()
@@ -151,6 +152,13 @@ class TradingExecutor:
 
         positions = await loop.run_in_executor(None, self.client.positions)
 
+        # Strategy follows the owner's /strategy command — switching clears
+        # signal memory so the first signal under the new rules re-pings.
+        strategy_name = resolve_strategy(self.store, settings)
+        if strategy_name != self._active_strategy:
+            self._last_signal.clear()
+            self._active_strategy = strategy_name
+
         # Universe is runtime-editable (/addsym · /delsym) — read it every cycle.
         for symbol in self.store.get_symbols(settings.symbols):
             try:
@@ -161,7 +169,7 @@ class TradingExecutor:
                 self.store.log_event("bars_error", f"{symbol}: {exc}"[:300])
                 continue
             closes = [float(b["close"]) for b in bars]
-            signal = generate_signal(closes, settings.fast, settings.slow)
+            signal = generate_for(strategy_name, closes, settings)
 
             # Signal-change ping (HOLD→BUY/SELL only — never repeats a held signal).
             ping: str | None = None

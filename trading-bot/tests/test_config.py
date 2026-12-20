@@ -98,3 +98,12 @@ def test_render_sync_env_parsing():
     defaults = load_settings(_env())
     assert defaults.render_api_key == ""
     assert defaults.render_service_id == ""
+
+
+def test_strategy_env_parsing():
+    settings = load_settings(_env())
+    assert settings.strategy == "sma_cross"                    # default
+    settings = load_settings(_env(STRATEGY="EMA921"))
+    assert settings.strategy == "ema921"                       # lowercased
+    settings = load_settings(_env(STRATEGY="sma"))
+    assert settings.strategy == "sma"

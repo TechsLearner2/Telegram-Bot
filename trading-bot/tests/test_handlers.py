@@ -658,3 +658,73 @@ async def test_watchlist_generic_instruments_error_still_gives_options():
     assert "connection reset" in text
     assert "couldn't read that watchlist" in text
     assert "set it manually" in text
+
+
+# ── /strategy — multi-strategy owner command ────────────────
+
+@pytest.mark.asyncio
+async def test_strategy_view_shows_active_and_options():
+    services = _services()
+    update = _update()
+    await handlers.cmd_strategy(update, _context(services))
+    text = await _reply_text(update)
+    assert "Active strategy" in text
+    assert "SMA(20/50)" in text                    # default label
+    assert "/strategy ema921" in text
+
+
+@pytest.mark.asyncio
+async def test_strategy_switch_ema921_applies_live():
+    services = _services()
+    update = _update()
+    await handlers.cmd_strategy(update, _context(services, ["ema921"]))
+    text = await _reply_text(update)
+    assert "Strategy set" in text
+    assert "EMA(9/21) pullback" in text
+    assert services.store.get_state("strategy") == "ema_pullback"
+    kinds = [kind for _t, kind, _d in services.store.recent_events(5)]
+    assert "strategy_set" in kinds
+
+    # view now reflects the new active strategy
+    update2 = _update()
+    await handlers.cmd_strategy(update2, _context(services))
+    text2 = await _reply_text(update2)
+    assert "Current: EMA(9/21) pullback" in text2   # active label switched
+    assert "Current: SMA(20/50)" not in text2
+
+
+@pytest.mark.asyncio
+async def test_strategy_alias_and_unknown_input():
+    services = _services()
+    update = _update()
+    await handlers.cmd_strategy(update, _context(services, ["sma"]))
+    assert services.store.get_state("strategy") == "sma_cross"
+
+    update2 = _update()
+    await handlers.cmd_strategy(update2, _context(services, ["frobnicate"]))
+    text = await _reply_text(update2)
+    assert "Unknown strategy" in text
+    assert services.store.get_state("strategy") == "sma_cross"  # unchanged
+
+
+@pytest.mark.asyncio
+async def test_strategy_denied_for_non_owner():
+    services = _services()
+    update = _update(uid=99)
+    await handlers.cmd_strategy(update, _context(services, ["ema921"]))
+    text = await _reply_text(update)
+    assert "Not authorized" in text
+    assert services.store.get_state("strategy") is None
+
+
+@pytest.mark.asyncio
+async def test_strategy_syncs_strategy_env(monkeypatch):
+    services = _services(render_api_key="rk", render_service_id="svc-1")
+    calls = _patch_render_put(monkeypatch, status=200)
+    update = _update()
+    await handlers.cmd_strategy(update, _context(services, ["ema921"]))
+    text = await _reply_text(update)
+    assert "Saved to Render env" in text
+    url, kwargs = calls[0]
+    assert url.endswith("/env-vars/STRATEGY")
+    assert kwargs["json"] == {"value": "ema_pullback"}
