@@ -73,6 +73,7 @@ SQLite (events, orders, kill flag, day-start equity)
 | `/watchlist webull [name]` | **import your Webull app watchlist via API** — US UAT data only: non-US/OTC tickers in the list error out (bot suggests a US-only list or manual set) |
 | `/addsym TSLA [AMD …]` | trade **any** stock (owner; same risk caps, max 20) |
 | `/delsym TSLA` | stop auto-trading a symbol (owner) |
+| `/strategy [sma\|ema921]` | view/switch the active strategy live (owner) — SMA(20/50) cross or EMA(9/21) pullback |
 | `/risk [trade\|daily\|stop <pct>]` | view/set **equity-% risk caps** + stop-loss (owner) |
 | `/stats` | trading journal: win rate, expectancy, realized P&L, open lots |
 | *(any message)* | AI advisor replies with **live-state analysis** + trained knowledge — advisory only, never executes |
@@ -104,6 +105,20 @@ Configure it with three env vars (see `.env.example`):
 | `STOP_LOSS_PCT` | `2` | hard stop-loss % from entry (0 = off); `/risk stop` overrides |
 | `RENDER_API_KEY` | *(empty = off)* | Render API key (Account Settings → API Keys) enables **auto-persist** of universe changes |
 | `RENDER_SERVICE_ID` | *(empty = off)* | your service id from the Render dashboard URL (`svc-…`) |
+
+### Multiple strategies — follow your command
+
+The bot is **not restricted to one strategy**. Switch live, owner-only:
+
+- **`/strategy sma`** — SMA(20/50) cross on M60 (momentum; default)
+- **`/strategy ema921`** — EMA(9/21) pullback: BUY a bounce off the fast EMA
+  in an uptrend, SELL on trend break (close < EMA21) or the death cross
+
+The active strategy drives the executor, every signal ping, and the AI's
+state block (labels update: `EMA9=…` vs `SMA20=…`). Applied from the next
+cycle; existing positions follow the new strategy's exits. Persisted via
+`STRATEGY` (env + Render auto-sync when configured). Backtest stays SMA
+(`fast`/`slow` args).
 
 ### Safety & risk pack
 

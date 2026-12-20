@@ -32,7 +32,7 @@ from telegram.ext import ContextTypes
 
 from .executor import is_market_hours
 from .handlers import _services
-from .strategy import generate_signal
+from .strategy import generate_for, resolve_strategy, signal_param_names, strategy_label
 
 logger = logging.getLogger("tradebot.ai")
 
@@ -109,8 +109,9 @@ async def build_state_block(services: SimpleNamespace) -> str:
         f"market: {'OPEN' if is_market_hours() else 'closed'}"
     )
     universe = store.get_symbols(settings.symbols)
+    strategy_name = resolve_strategy(store, settings)
     lines.append(
-        f"- Strategy: SMA({settings.fast}/{settings.slow}) on {settings.timespan}; "
+        f"- Strategy: {strategy_label(strategy_name, settings)} on {settings.timespan}; "
         f"symbols: {', '.join(universe)}"
     )
     lines.append(
@@ -126,10 +127,11 @@ async def build_state_block(services: SimpleNamespace) -> str:
                 lambda s=symbol: services.client.bars(s, settings.timespan, settings.slow + 5),
             )
             closes = [float(b["close"]) for b in bars]
-            sig = generate_signal(closes, settings.fast, settings.slow)
+            sig = generate_for(strategy_name, closes, settings)
+            fast_name, slow_name = signal_param_names(strategy_name, settings)
             lines.append(
                 f"- Signal {symbol}: {sig.action} @ {_fmt(sig.price)} "
-                f"(SMA{settings.fast}={_fmt(sig.fast_sma)}, SMA{settings.slow}={_fmt(sig.slow_sma)})"
+                f"({fast_name}={_fmt(sig.fast_sma)}, {slow_name}={_fmt(sig.slow_sma)})"
             )
         except Exception as exc:  # noqa: BLE001 — one bad symbol must not block /ai
             lines.append(f"- Signal {symbol}: unavailable ({exc})")
@@ -234,6 +236,8 @@ async def build_ticker_block(services: SimpleNamespace, text: str) -> str:
         return ""
     settings = services.settings
     loop = asyncio.get_running_loop()
+    strategy_name = resolve_strategy(services.store, settings)
+    fast_name, slow_name = signal_param_names(strategy_name, settings)
     lines = ["ON-DEMAND TICKER ANALYSIS (mentioned in your message, SANDBOX data):"]
     for sym in tickers:
         try:
@@ -246,12 +250,12 @@ async def build_ticker_block(services: SimpleNamespace, text: str) -> str:
                     f"- {sym}: not enough data ({len(closes)} bars < {settings.slow + 1})"
                 )
                 continue
-            sig = generate_signal(closes, settings.fast, settings.slow)
+            sig = generate_for(strategy_name, closes, settings)
             change = (closes[-1] / closes[0] - 1.0) * 100.0
             lines.append(
                 f"- {sym}: last {_fmt(closes[-1])} ({change:+.1f}% over {len(closes)} bars) "
-                f"→ {sig.action} (SMA{settings.fast}={_fmt(sig.fast_sma)}, "
-                f"SMA{settings.slow}={_fmt(sig.slow_sma)})"
+                f"→ {sig.action} ({fast_name}={_fmt(sig.fast_sma)}, "
+                f"{slow_name}={_fmt(sig.slow_sma)})"
             )
         except Exception as exc:  # noqa: BLE001 — one bad ticker must not block the answer
             lines.append(f"- {sym}: no data ({exc})")

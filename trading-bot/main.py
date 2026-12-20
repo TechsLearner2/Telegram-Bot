@@ -105,6 +105,7 @@ def main() -> int:
         ("delsym", handlers.cmd_delsym),
         ("risk", handlers.cmd_risk),
         ("stats", handlers.cmd_stats),
+        ("strategy", handlers.cmd_strategy),
         ("research", ai.cmd_research),
         ("lockstatus", auth.lock_status),
         ("setpasscode", auth.set_passcode),

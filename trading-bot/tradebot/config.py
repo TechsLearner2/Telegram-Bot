@@ -84,6 +84,7 @@ class Settings:
     daily_loss_pct: float = 0.0
     stop_loss_pct: float = 2.0  # per-position hard stop; 0 = off
     max_universe: int = 20      # symbols the strategy may watch/trade
+    strategy: str = "sma_cross"  # boot strategy; /strategy overrides at runtime
     # Render Public API — auto-persist STRATEGY_SYMBOLS on universe changes
     # (Account Settings → API Keys; service id from the dashboard URL, svc-…)
     render_api_key: str = ""
@@ -153,6 +154,7 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
     daily_loss_pct = _env_float(env, "DAILY_LOSS_PCT", 0.0)
     stop_loss_pct = _env_float(env, "STOP_LOSS_PCT", 2.0)
     max_universe = max(1, _env_int(env, "MAX_UNIVERSE", 20))
+    strategy = _env(env, "STRATEGY", "sma_cross").strip().lower()
     render_api_key = _env(env, "RENDER_API_KEY")
     render_service_id = _env(env, "RENDER_SERVICE_ID")
     if (
@@ -185,6 +187,7 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
         daily_loss_pct=daily_loss_pct,
         stop_loss_pct=stop_loss_pct,
         max_universe=max_universe,
+        strategy=strategy,
         render_api_key=render_api_key,
         render_service_id=render_service_id,
         poll_seconds=max(15, _env_int(env, "TRADE_POLL_SECONDS", 60)),

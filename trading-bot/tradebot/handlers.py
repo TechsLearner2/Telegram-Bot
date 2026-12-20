@@ -16,6 +16,7 @@ from telegram.ext import ContextTypes
 from . import auth
 from .backtest import run_backtest
 from .risk import resolve_caps
+from .strategy import STRATEGY_ALIASES, resolve_strategy, strategy_label
 from .executor import is_market_hours
 
 logger = logging.getLogger("tradebot.handlers")
@@ -31,6 +32,7 @@ HELP_TEXT = (
     "/symbols — active trading universe\n"
     "/watchlist — view or SET your whole list in one message (owner)\n"
     "/watchlist webull [name] — import your Webull app watchlist via API\n"
+    "/strategy [sma|ema921] — view/switch the active strategy (owner)\n"
     "/risk — view/set % risk caps + stop-loss (owner)\n"
     "/stats — trading journal: win rate, expectancy, P&L\n"
     "/addsym TSLA [AMD …] · /delsym TSLA — trade ANY stock (owner)\n"
@@ -268,8 +270,8 @@ def _persist_line(sync: str, symbols) -> str:
     return manual
 
 
-async def sync_render_env(services, symbols) -> str:
-    """Upsert STRATEGY_SYMBOLS on the Render service via the Public API.
+async def sync_render_env_value(services, key: str, value: str) -> str:
+    """Upsert one env var on the Render service via the Public API.
 
     Uses PUT /v1/services/{id}/env-vars/{key} (single-key upsert — never the
     bulk PUT, which replaces ALL vars). Render applies env changes on the
@@ -281,13 +283,12 @@ async def sync_render_env(services, symbols) -> str:
         return ""
     url = (
         f"https://api.render.com/v1/services/{settings.render_service_id}"
-        "/env-vars/STRATEGY_SYMBOLS"
+        f"/env-vars/{key}"
     )
     headers = {
         "Authorization": f"Bearer {settings.render_api_key}",
         "Accept": "application/json",
     }
-    value = ",".join(symbols)
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             res = await client.put(url, headers=headers, json={"value": value})
@@ -295,7 +296,7 @@ async def sync_render_env(services, symbols) -> str:
         return f"⚠️ Render sync failed: {str(exc)[:120]}"
     if res.status_code in (200, 201):
         try:
-            services.store.log_event("render_sync", f"STRATEGY_SYMBOLS={value}")
+            services.store.log_event("render_sync", f"{key}={value}")
         except Exception:  # noqa: BLE001
             pass
         return "💾 Saved to Render env — survives redeploys (applies on next deploy)."
@@ -304,6 +305,13 @@ async def sync_render_env(services, symbols) -> str:
     if res.status_code == 404:
         return "⚠️ Render sync failed: service not found (RENDER_SERVICE_ID)."
     return f"⚠️ Render sync failed (HTTP {res.status_code})."
+
+
+async def sync_render_env(services, symbols) -> str:
+    """Upsert the trading universe (STRATEGY_SYMBOLS) — see sync_render_env_value."""
+    return await sync_render_env_value(
+        services, "STRATEGY_SYMBOLS", ",".join(symbols)
+    )
 
 
 async def cmd_symbols(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -739,3 +747,52 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
     lines.append("_Paper only — expectancy is a sample statistic, not a promise._")
     await update.effective_message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+async def cmd_strategy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: view or switch the active strategy — the bot follows it live."""
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+    store = services.store
+    settings = services.settings
+    args = list(context.args or [])
+
+    if not args:
+        active = resolve_strategy(store, settings)
+        text = (
+            "🧪 *Active strategy*\n"
+            f"Current: {strategy_label(active, settings)}\n\n"
+            "*Available:*\n"
+            "• `/strategy sma` — SMA(20/50) cross (momentum)\n"
+            "• `/strategy ema921` — EMA(9/21) pullback "
+            "(buy dips in uptrends, exit on breaks)\n\n"
+            "Switch: `/strategy <name>` — applies from the next cycle; "
+            "existing positions follow the new strategy's exits."
+        )
+        return await update.effective_message.reply_text(text, parse_mode="Markdown")
+
+    key = args[0].strip().lower()
+    if key not in STRATEGY_ALIASES:
+        return await update.effective_message.reply_text(
+            f"❌ Unknown strategy '{args[0]}'. Try: /strategy sma · /strategy ema921"
+        )
+    name = STRATEGY_ALIASES[key]
+    store.set_state("strategy", name)
+    store.log_event("strategy_set", strategy_label(name, settings))
+    sync = await sync_render_env_value(services, "STRATEGY", name)
+    msg = f"✅ Strategy set — the bot now follows: {strategy_label(name, settings)}"
+    if name == "ema_pullback":
+        msg += (
+            "\nBUY: bounce off EMA9 in an uptrend · "
+            "SELL: close < EMA21 or EMA9 crosses below EMA21"
+        )
+    else:
+        msg += (
+            f"\nBUY/SELL on SMA{settings.fast}×SMA{settings.slow} crosses "
+            f"on {settings.timespan}"
+        )
+    msg += "\nExisting positions follow the new strategy's exits."
+    if sync:
+        msg += f"\n{sync}"
+    await update.effective_message.reply_text(msg)

@@ -518,3 +518,14 @@ async def test_state_block_follows_runtime_universe():
     assert "- Signal TSLA:" in block
     assert "NVDA" not in block          # boot default is NOT in the runtime list
     assert "MSFT" not in block
+
+
+@pytest.mark.asyncio
+async def test_state_block_follows_active_strategy():
+    services = _services()
+    services.store.set_state("strategy", "ema_pullback")
+    block = await ai.build_state_block(services)
+    assert "EMA(9/21) pullback" in block            # label follows /strategy
+    assert "EMA9=" in block and "EMA21=" in block   # param text follows too
+    assert "SMA(20/50)" not in block
+    assert "Signal AAPL:" in block
