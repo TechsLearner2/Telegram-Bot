@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dotenv import load_dotenv  # noqa: E402
 
-from tradebot import ai, auth, handlers  # noqa: E402
+from tradebot import ai, auth, handlers, keepalive  # noqa: E402
 from tradebot.config import load_settings  # noqa: E402
 from tradebot.executor import TradingExecutor  # noqa: E402
 from tradebot.health import start_health_server  # noqa: E402
@@ -61,6 +61,9 @@ def main() -> int:
             f"killed={'1' if store.killed else '0'}"
         ),
     )
+    # Ping our own public /health every 10 min so Render never spins the
+    # service down (outbound Telegram polling doesn't count as traffic).
+    keepalive.start()
 
     from telegram import Update
     from telegram.ext import (

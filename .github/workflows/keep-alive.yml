@@ -1,8 +1,12 @@
-# Ping Render services' /health endpoints every 10 minutes so free-tier
-# instances never stay asleep: the first request wakes a spun-down service
-# and repeated traffic keeps it awake. In-app keep-alive (keepalive.py)
-# prevents sleep while a process runs; this workflow also wakes services
-# that already spun down.
+# Ping Render services' /health endpoints so free-tier instances never
+# stay asleep: the first request wakes a spun-down service and repeated
+# traffic keeps it awake. In-app keep-alive (keepalive.py /
+# trading-bot/tradebot/keepalive.py) prevents sleep while a process
+# runs; this workflow also wakes services that already spun down.
+#
+# Reliability note: GitHub's schedule service is known to delay or drop
+# cron runs for hours (platform-side issue since2026) — this workflow is
+# the WAKE layer, not the only layer; the in-app pinger holds uptime.
 #
 # Required repo variable:  KEEP_ALIVE_URL            (ADHITHIYA)
 # Optional repo variable:  TRADING_KEEP_ALIVE_URL    (paper-trading bot —
@@ -27,30 +31,37 @@ jobs:
           KEEP_ALIVE_URL: ${{ vars.KEEP_ALIVE_URL }}
           TRADING_KEEP_ALIVE_URL: ${{ vars.TRADING_KEEP_ALIVE_URL }}
         run: |
+          # A spun-down instance answers 502/503 while it cold-starts
+          # (~30–60s). Retry so the first request starts the boot and a
+          # later attempt catches HTTP 200 — the old single 15s retry was
+          # too short and left the trading bot asleep (HTTP 502).
           ping_url() {
-            local url="$1" label="$2" code
-            # A cold start can take ~60s; try twice so a sleeping service still wakes.
-            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "$url" || true)
-            if [ "$code" != "200" ]; then
-              echo "[$label] first attempt got HTTP ${code:-none}; retrying once in 15s..."
-              sleep 15
-              code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "$url" || true)
-            fi
-            if [ "$code" != "200" ]; then
-              echo "::error::[$label] health check failed for $url (HTTP ${code:-none})"
-              return 1
-            fi
-            echo "[$label] OK: $url is awake (HTTP 200)"
+            local url="$1" label="$2" code attempt
+            for attempt in 1 2 3 4; do
+              code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 45 "$url" || true)
+              if [ "$code" = "200" ]; then
+                echo "[$label] OK: $url is awake (HTTP 200)"
+                return 0
+              fi
+              echo "[$label] attempt $attempt got HTTP ${code:-none}; retrying in 10s..."
+              sleep 10
+            done
+            echo "::error::[$label] health check failed for $url (HTTP ${code:-none})"
+            return 1
           }
 
           if [ -z "$KEEP_ALIVE_URL" ]; then
             echo "::error::Repository variable KEEP_ALIVE_URL is not set. Add it under Settings → Secrets and variables → Actions → Variables, e.g. https://your-service.onrender.com/health"
             exit 1
           fi
-          ping_url "$KEEP_ALIVE_URL" "adhithiya"
-
+          # Ping BOTH services even if the first fails — one dead service
+          # must not stop the other from being woken (bash -e would abort
+          # the step on the first failure otherwise).
+          fail=0
+          ping_url "$KEEP_ALIVE_URL" "adhithiya" || fail=1
           if [ -n "$TRADING_KEEP_ALIVE_URL" ]; then
-            ping_url "$TRADING_KEEP_ALIVE_URL" "trading-bot"
+            ping_url "$TRADING_KEEP_ALIVE_URL" "trading-bot" || fail=1
           else
             echo "TRADING_KEEP_ALIVE_URL not set yet — skipping trading-bot ping (set it after deploying trading-bot)."
           fi
+          exit $fail

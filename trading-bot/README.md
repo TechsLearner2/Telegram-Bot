@@ -206,16 +206,25 @@ Commands: `/lockstatus` · `/setpasscode <code|off>` · `/allow` · `/revoke` ·
 
 ## Staying alive 24/7 on Render (free tier)
 
-Free Render instances sleep after ~15 min without HTTP traffic. Two pieces
-keep this bot up:
+Free Render instances are killed after ~15 min without **inbound** HTTP
+traffic — the bot's outbound Telegram polling does not count. Two layers
+keep this bot up (same design as the ADHITHIYA service):
 
-1. **Keep-alive cron** — the repo's `Keep Render awake` workflow pings
-   `/health` every 10 minutes. After deploying, add a repo variable
-   **`TRADING_KEEP_ALIVE_URL`** (GitHub → Settings → Secrets and variables →
-   Actions → Variables) with your service URL, e.g.
-   `https://trading-bot-xxxx.onrender.com/health`. Until it's set the
-   trading-bot ping is skipped and the workflow stays green.
-2. **`/health` endpoint** — served by the bot itself (port `PORT`).
+1. **In-app keep-alive** (`tradebot/keepalive.py`, armed in `main.py`) —
+   a daemon thread pings the service's own public `/health` every 10
+   minutes via `RENDER_EXTERNAL_URL` (set automatically by Render), so the
+   instance never idles out while the process runs. Zero configuration;
+   set `KEEP_ALIVE_URL=off` on the service to disable it.
+2. **External wake pings** — the repo's `Keep Render awake` GitHub Actions
+   workflow pings `/health` every 10 minutes and retries through cold
+   starts (502/503) to wake a sleeping service. Needs repo variables
+   `KEEP_ALIVE_URL` + `TRADING_KEEP_ALIVE_URL` (GitHub → Settings →
+   Secrets and variables → Actions → Variables). Caveat: GitHub's schedule
+   service is currently known to delay or drop cron runs for hours
+   (platform-side), so layer 1 is what holds uptime — layer 2 only needs
+   to land one successful ping to wake the bot after a sleep.
+
+**`/health` endpoint** — served by the bot itself (port `PORT`).
 
 ### Boot safety (ephemeral disk)
 
