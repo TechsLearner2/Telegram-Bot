@@ -108,3 +108,17 @@ def test_strategy_env_parsing():
     # legacy values pass through config raw; resolve_strategy normalizes them
     settings = load_settings(_env(STRATEGY="sma_cross"))
     assert settings.strategy == "sma_cross"
+
+
+def test_research_toggles_default_on_and_env_off():
+    settings = load_settings(_env())
+    assert settings.briefing is True
+    assert settings.autoresearch is True
+
+    off = load_settings(_env(BRIEFING="0", AUTORESEARCH="0"))
+    assert off.briefing is False
+    assert off.autoresearch is False
+
+    on = load_settings(_env(BRIEFING="1", AUTORESEARCH="1"))
+    assert on.briefing is True
+    assert on.autoresearch is True

@@ -733,3 +733,107 @@ async def test_strategy_syncs_strategy_env(monkeypatch):
     url, kwargs = calls[0]
     assert url.endswith("/env-vars/STRATEGY")
     assert kwargs["json"] == {"value": "ema_pullback"}
+
+
+# ── task-25: /patterns · /briefing · /autoresearch ──────────────────
+
+
+@pytest.mark.asyncio
+async def test_patterns_command_returns_scan():
+    services = _services()
+    update = _update()
+    await handlers.cmd_patterns(update, _context(services, ["AAPL"]))
+    text = await _reply_text(update)
+    assert "AAPL" in text
+    assert "bars" in text
+    assert "\u2022" in text  # bullet line for flags or the empty note
+
+
+@pytest.mark.asyncio
+async def test_patterns_defaults_to_first_universe_symbol():
+    services = _services()
+    update = _update()
+    await handlers.cmd_patterns(update, _context(services))
+    text = await _reply_text(update)
+    assert services.settings.symbols[0] in text
+
+
+@pytest.mark.asyncio
+async def test_patterns_rejects_bad_ticker_and_non_owner():
+    services = _services()
+    update = _update()
+    await handlers.cmd_patterns(update, _context(services, ["BAD!"]))
+    text = await _reply_text(update)
+    assert "Not a valid ticker" in text
+
+    update2 = _update(uid=999)
+    await handlers.cmd_patterns(update2, _context(services, ["AAPL"]))
+    text2 = await _reply_text(update2)
+    assert text2 == "Not authorized."
+
+
+@pytest.mark.asyncio
+async def test_briefing_usage_shows_current_state():
+    services = _services()
+    update = _update()
+    await handlers.cmd_briefing(update, _context(services))
+    text = await _reply_text(update)
+    assert "/briefing on|off" in text
+    assert "ON" in text  # default is on
+
+
+@pytest.mark.asyncio
+async def test_briefing_toggle_persists_and_logs():
+    services = _services()
+    update = _update()
+    await handlers.cmd_briefing(update, _context(services, ["off"]))
+    text = await _reply_text(update)
+    assert "disabled" in text
+    assert services.store.get_state("briefing") == "0"
+    kinds = [k for _t, k, _d in services.store.recent_events(5)]
+    assert "briefing_toggle" in kinds
+
+    # flipping again works; repeating the same value is a no-op note
+    update2 = _update()
+    await handlers.cmd_briefing(update2, _context(services, ["on"]))
+    text2 = await _reply_text(update2)
+    assert "ENABLED" in text2
+    assert services.store.get_state("briefing") == "1"
+
+    update3 = _update()
+    await handlers.cmd_briefing(update3, _context(services, ["on"]))
+    text3 = await _reply_text(update3)
+    assert "Already ON" in text3
+
+
+@pytest.mark.asyncio
+async def test_autoresearch_toggle_and_usage():
+    services = _services()
+    update = _update()
+    await handlers.cmd_autoresearch(update, _context(services))
+    text = await _reply_text(update)
+    assert "/autoresearch on|off" in text
+
+    update2 = _update()
+    await handlers.cmd_autoresearch(update2, _context(services, ["off"]))
+    text2 = await _reply_text(update2)
+    assert "disabled" in text2
+    assert services.store.get_state("autoresearch") == "0"
+
+    update3 = _update()
+    await handlers.cmd_autoresearch(update3, _context(services, ["on"]))
+    text3 = await _reply_text(update3)
+    assert "ENABLED" in text3
+    assert "\u22653%" in text3  # threshold shown to the owner
+    kinds = [k for _t, k, _d in services.store.recent_events(5)]
+    assert "autoresearch_toggle" in kinds
+
+
+@pytest.mark.asyncio
+async def test_briefing_and_autoresearch_denied_for_non_owner():
+    services = _services()
+    update = _update(uid=999)
+    await handlers.cmd_briefing(update, _context(services, ["off"]))
+    text = await _reply_text(update)
+    assert text == "Not authorized."
+    assert services.store.get_state("briefing") is None

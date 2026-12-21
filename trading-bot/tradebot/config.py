@@ -102,6 +102,10 @@ class Settings:
     ai_model: str = "openrouter/free"
     ai_cooldown_seconds: float = 5.0
     ai_web_search: bool = False
+    # Self-research (both owner-toggleable at runtime via /briefing and
+    # /autoresearch; store overrides these boot defaults)
+    briefing: bool = True        # weekday 08:00 NY pre-market research DM
+    autoresearch: bool = True    # research WHY when a symbol moves >= 3%
     # ADHITHIYA-style passcode lock (empty = lock off → owner-only, as before)
     bot_passcode: str = ""
     max_passcode_attempts: int = 5
@@ -201,6 +205,8 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
         ai_model=_env(env, "AI_MODEL", "openrouter/free"),
         ai_cooldown_seconds=max(0.0, _env_float(env, "AI_COOLDOWN_SECONDS", 5.0)),
         ai_web_search=_env(env, "AI_WEB_SEARCH", "").strip().lower() in {"1", "true", "yes", "on"},
+        briefing=_env(env, "BRIEFING", "1").strip().lower() in {"1", "true", "yes", "on"},
+        autoresearch=_env(env, "AUTORESEARCH", "1").strip().lower() in {"1", "true", "yes", "on"},
         bot_passcode=_env(env, "BOT_PASSCODE"),
         max_passcode_attempts=max(1, _env_int(env, "PASSCODE_MAX_ATTEMPTS", 5)),
         passcode_lockout_seconds=max(30, _env_int(env, "PASSCODE_LOCKOUT_SECONDS", 900)),

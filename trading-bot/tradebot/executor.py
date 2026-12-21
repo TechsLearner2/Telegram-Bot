@@ -27,6 +27,38 @@ NEW_YORK = ZoneInfo("America/New_York")
 # Owner gets at most one strategy-error DM per 30 minutes (first one is instant).
 ERROR_PING_THROTTLE = 1800.0
 
+# Auto-research trigger: |move| beyond this % fires on_big_move (deep dive).
+AUTORESEARCH_MOVE_PCT = 3.0
+
+
+def session_move_pct(bars: list, closes: list[float]) -> float:
+    """% move of the latest close vs the previous session close.
+
+    Bar `time` is a Webull epoch (>= 1e9): the reference is the last
+    close strictly before today's NY midnight. Epoch-less fixtures fall
+    back to the 5-bar change.
+    """
+    if not closes:
+        return 0.0
+    if len(closes) >= 6:
+        epoch = float((bars[-1] or {}).get("time") or 0)
+        if epoch >= 1e9:
+            ny = datetime.fromtimestamp(epoch, tz=NEW_YORK)
+            boundary = datetime(ny.year, ny.month, ny.day, tzinfo=NEW_YORK).timestamp()
+            prev = next(
+                (
+                    float(b["close"])
+                    for b in reversed(bars)
+                    if float((b or {}).get("time") or 0) < boundary
+                    and float((b or {}).get("close") or 0) > 0
+                ),
+                None,
+            )
+            if prev:
+                return (closes[-1] / prev - 1.0) * 100.0
+        return (closes[-1] / closes[-6] - 1.0) * 100.0
+    return 0.0
+
 
 def is_market_hours(now: datetime | None = None) -> bool:
     """US regular trading hours, Mon–Fri (holiday calendar not modelled in v1)."""
@@ -53,6 +85,9 @@ class TradingExecutor:
         # Set by main() after the application exists: async (text) -> None.
         # Called on every successfully submitted paper order (owner DM ping).
         self.notifier = None
+        # Set by main(): async (symbol, move_pct) -> None — event-driven
+        # auto-research hook (wired to ai.maybe_autoresearch).
+        self.on_big_move = None
         self._last_signal: dict[str, str] = {}
         self._last_error_ping: float | None = None
         self._active_strategy: str | None = None
@@ -169,6 +204,20 @@ class TradingExecutor:
                 self.store.log_event("bars_error", f"{symbol}: {exc}"[:300])
                 continue
             closes = [float(b["close"]) for b in bars]
+
+            # Event-driven auto-research: a watchlist/position move beyond
+            # the threshold fires the hook main() wired to
+            # ai.maybe_autoresearch (guarded there: toggle + cooldowns).
+            if self.on_big_move is not None:
+                move = session_move_pct(bars, closes)
+                if abs(move) >= AUTORESEARCH_MOVE_PCT:
+                    try:
+                        await self.on_big_move(symbol, move)
+                    except Exception as hook_exc:  # noqa: BLE001 — never break the cycle
+                        self.store.log_event(
+                            "big_move_error", f"{symbol}: {hook_exc}"[:300]
+                        )
+
             signal = generate_for(strategy_name, closes, settings)
 
             # Signal-change ping (HOLD→BUY/SELL only — never repeats a held signal).
