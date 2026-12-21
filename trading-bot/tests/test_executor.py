@@ -399,3 +399,86 @@ async def test_default_strategy_is_ema_and_legacy_store_migrates():
     assert ex._last_signal.get("AAPL") == "BUY"      # re-primed under EMA
     assert len(client.placed) == 1                   # no duplicate entry
     assert len([p for p in pings if p.startswith("📈 SIGNAL")]) == 1
+
+
+# ── task-25: big-move hook + session move detection ─────────────────
+
+
+def test_session_move_pct_five_bar_fallback():
+    from tradebot.executor import session_move_pct
+
+    closes = [100.0] * 5 + [106.0]
+    pct = session_move_pct(_bars(closes), closes)
+    assert pct == pytest.approx(6.0, abs=1e-9)
+
+
+def test_session_move_pct_uses_previous_session_close():
+    from datetime import datetime as _dt
+
+    from tradebot.executor import session_move_pct
+
+    yesterday = _dt(2026, 12, 15, 16, 0, tzinfo=NY).timestamp()
+    today_open = _dt(2026, 12, 16, 9, 35, tzinfo=NY).timestamp()
+    today_now = _dt(2026, 12, 16, 11, 0, tzinfo=NY).timestamp()
+    bars = [
+        {"time": yesterday, "open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 1},
+        {"time": yesterday + 60, "open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 1},
+        {"time": yesterday + 120, "open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 1},
+        {"time": yesterday + 180, "open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 1},
+        {"time": today_open, "open": 100.0, "high": 103.0, "low": 100.0, "close": 103.0, "volume": 1},
+        {"time": today_now, "open": 103.0, "high": 103.5, "low": 103.0, "close": 103.4, "volume": 1},
+    ]
+    closes = [b["close"] for b in bars]
+    # prev session close = 100 (last bar before today's NY midnight), now 103.4
+    pct = session_move_pct(bars, closes)
+    assert pct == pytest.approx(3.4, abs=1e-9)
+
+
+@pytest.mark.asyncio
+async def test_on_big_move_hook_fires_on_threshold_cross():
+    store = Store(":memory:")
+    client = FakeClient(closes=[100.0] * 30 + [100.0, 100.0, 100.0, 100.0, 100.0, 106.0])
+    executor = _executor(_settings(), client, store)
+    fired = []
+
+    async def hook(symbol, move_pct):
+        fired.append((symbol, move_pct))
+
+    executor.on_big_move = hook
+    summary = await executor.cycle()
+    assert summary["market_open"] is True
+    assert len(fired) == 1
+    symbol, pct = fired[0]
+    assert symbol == "AAPL"
+    assert pct == pytest.approx(6.0, abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_on_big_move_hook_quiet_on_flat_series():
+    store = Store(":memory:")
+    client = FakeClient(closes=[100.0] * 36)
+    executor = _executor(_settings(), client, store)
+    fired = []
+
+    async def hook(symbol, move_pct):
+        fired.append(symbol)
+
+    executor.on_big_move = hook
+    await executor.cycle()
+    assert not fired
+
+
+@pytest.mark.asyncio
+async def test_on_big_move_hook_error_does_not_kill_cycle():
+    store = Store(":memory:")
+    client = FakeClient(closes=[100.0] * 30 + [100.0, 100.0, 100.0, 100.0, 100.0, 106.0])
+    executor = _executor(_settings(), client, store)
+
+    async def hook(symbol, move_pct):
+        raise RuntimeError("ai down")
+
+    executor.on_big_move = hook
+    summary = await executor.cycle()  # must not raise
+    assert summary["market_open"] is True
+    kinds = [k for _t, k, _d in store.recent_events(50)]
+    assert "big_move_error" in kinds

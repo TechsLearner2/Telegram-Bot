@@ -15,6 +15,7 @@ from telegram.ext import ContextTypes
 
 from . import auth
 from .backtest import run_backtest
+from .patterns import analyze as analyze_patterns
 from .risk import resolve_caps
 from .strategy import STRATEGY_ALIASES, resolve_strategy, strategy_label
 from .executor import is_market_hours
@@ -44,6 +45,9 @@ HELP_TEXT = (
     "💬 Just send me a message — I answer from live sandbox state + a trained "
     "trading knowledge base. Advisory only; the AI never places orders.\n"
     "/research <question> — live web research (needs AI_WEB_SEARCH=1)\n"
+    "/patterns [SYM] — candlestick pattern scan of a ticker (owner)\n"
+    "/briefing on|off — weekday 08:00 NY auto pre-market research DM (owner)\n"
+    "/autoresearch on|off — auto deep-dive when a watchlist name moves ≥3% (owner)\n"
     "💬 Mention any ticker ($NVDA, “analyze TSLA”) — the AI fetches live data for it\n"
     "\n"
     "*Security (owner)*\n"
@@ -86,6 +90,111 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await cmd_start(update, context)
+
+
+async def cmd_patterns(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: rule-based candlestick pattern scan for a ticker."""
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+    settings = services.settings
+    symbol = ""
+    if context.args:
+        symbol = context.args[0].strip().upper()
+    if not symbol:
+        symbol = settings.symbols[0]
+    if not _SYM_RE.match(symbol):
+        return await update.effective_message.reply_text(
+            f"❌ Not a valid ticker: {symbol}"
+        )
+    try:
+        loop = asyncio.get_running_loop()
+        bars = await loop.run_in_executor(
+            None,
+            lambda s=symbol: services.client.bars(s, settings.timespan, settings.slow + 40),
+        )
+    except Exception as exc:  # noqa: BLE001 — surface the API error, don't crash
+        return await update.effective_message.reply_text(
+            f"❌ Could not fetch {symbol} bars: {str(exc)[:200]}"
+        )
+    if not bars:
+        return await update.effective_message.reply_text(f"❌ No bars returned for {symbol}.")
+    closes = [float(b["close"]) for b in bars]
+    flags = analyze_patterns(bars)
+    text = f"🕯 *{symbol}* — {len(bars)} bars, last {closes[-1]:,.2f}\n"
+    if flags:
+        text += "\n".join(f"• {f}" for f in flags[:8])
+    else:
+        text += "• No recognized patterns in this window."
+    text += "\n_Research aid only — not a trade recommendation._"
+    await update.effective_message.reply_text(text, parse_mode="Markdown")
+
+
+def _toggle_reply(services: SimpleNamespace, key: str, default: bool, want: bool) -> str:
+    """Flip a boolean store toggle. Returns '' on change, or a no-op note."""
+    store = services.store
+    raw = store.get_state(key)
+    current = default if raw not in {"0", "1"} else raw == "1"
+    if want == current:
+        return f"💡 Already {'ON' if current else 'OFF'} — nothing changed."
+    store.set_state(key, "1" if want else "0")
+    store.log_event(f"{key}_toggle", "on" if want else "off")
+    return ""
+
+
+async def cmd_briefing(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: toggle the weekday 08:00 NY pre-market research briefing."""
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+    settings = services.settings
+    if not context.args or context.args[0].lower() not in {"on", "off"}:
+        raw = services.store.get_state("briefing")
+        current = settings.briefing if raw not in {"0", "1"} else raw == "1"
+        return await update.effective_message.reply_text(
+            f"Usage: /briefing on|off — currently {'ON' if current else 'OFF'}"
+        )
+    want = context.args[0].lower() == "on"
+    msg = _toggle_reply(services, "briefing", settings.briefing, want)
+    if msg.startswith("💡"):
+        return await update.effective_message.reply_text(msg)
+    sync = await sync_render_env_value(services, "BRIEFING", "1" if want else "0")
+    text = (
+        "✅ Pre-market briefing ENABLED — weekdays 08:00 New York"
+        if want
+        else "🔕 Pre-market briefing disabled."
+    )
+    if sync:
+        text += f"\n{sync}"
+    await update.effective_message.reply_text(text)
+
+
+async def cmd_autoresearch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: toggle event-driven auto deep-dives on >=3% watchlist moves."""
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+    settings = services.settings
+    if not context.args or context.args[0].lower() not in {"on", "off"}:
+        raw = services.store.get_state("autoresearch")
+        current = settings.autoresearch if raw not in {"0", "1"} else raw == "1"
+        return await update.effective_message.reply_text(
+            f"Usage: /autoresearch on|off — currently {'ON' if current else 'OFF'}"
+        )
+    want = context.args[0].lower() == "on"
+    msg = _toggle_reply(services, "autoresearch", settings.autoresearch, want)
+    if msg.startswith("💡"):
+        return await update.effective_message.reply_text(msg)
+    sync = await sync_render_env_value(services, "AUTORESEARCH", "1" if want else "0")
+    text = (
+        "✅ Auto-research ENABLED — deep-dive DM when a watchlist name moves ≥3% "
+        "(once per symbol per day, 30-min quiet period)"
+        if want
+        else "🔕 Auto-research disabled."
+    )
+    if sync:
+        text += f"\n{sync}"
+    await update.effective_message.reply_text(text)
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

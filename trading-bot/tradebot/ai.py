@@ -19,7 +19,7 @@ import json
 import re
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, time as dtime
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -32,6 +32,8 @@ from telegram.ext import ContextTypes
 
 from .executor import is_market_hours
 from .handlers import _services
+from .patterns import analyze as analyze_patterns
+from .ml import analyze as ml_analyze
 from .strategy import generate_for, resolve_strategy, signal_param_names, strategy_label
 
 logger = logging.getLogger("tradebot.ai")
@@ -67,6 +69,46 @@ NOT_CONFIGURED = (
 
 def _fmt(value: float | None, digits: int = 2) -> str:
     return f"{value:,.{digits}f}" if value is not None else "n/a"
+
+
+def _next_open(now: datetime) -> datetime:
+    """Next regular open (09:30 America/New_York) strictly after `now`.
+
+    Weekends skipped; holidays are not modelled (same v1 stance as
+    is_market_hours).
+    """
+    candidate = now.replace(hour=9, minute=30, second=0, microsecond=0)
+    if candidate <= now:
+        candidate += timedelta(days=1)
+    while candidate.weekday() >= 5:
+        candidate += timedelta(days=1)
+    return candidate
+
+
+def _fmt_delta(delta: timedelta) -> str:
+    total = int(delta.total_seconds())
+    hours, rem = divmod(max(total, 0), 3600)
+    minutes = rem // 60
+    return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m"
+
+
+def _time_line() -> str:
+    """Exact clock + US session context for the AI state block."""
+    now_ny = datetime.now(ZoneInfo("America/New_York"))
+    now_utc = datetime.now(ZoneInfo("UTC"))
+    if is_market_hours(now_ny):
+        close = now_ny.replace(hour=16, minute=0, second=0, microsecond=0)
+        session = f"market OPEN — closes in {_fmt_delta(close - now_ny)}"
+    elif now_ny.weekday() >= 5:
+        session = f"weekend — opens in {_fmt_delta(_next_open(now_ny) - now_ny)}"
+    elif now_ny.time() < dtime(9, 30):
+        session = f"pre-market — opens in {_fmt_delta(_next_open(now_ny) - now_ny)}"
+    else:
+        session = f"after-hours — opens in {_fmt_delta(_next_open(now_ny) - now_ny)}"
+    return (
+        f"- Time: {now_utc.strftime('%Y-%m-%d %H:%M')} UTC · "
+        f"{now_ny.strftime('%a %d %b %H:%M')} New York ({session})"
+    )
 
 
 async def build_state_block(services: SimpleNamespace) -> str:
@@ -117,6 +159,7 @@ async def build_state_block(services: SimpleNamespace) -> str:
         else:
             lines.append("- Positions: none")
 
+    lines.append(_time_line())
     lines.append(
         f"- Kill switch: {'ACTIVE (trading halted)' if store.killed else 'off'}; "
         f"market: {'OPEN' if is_market_hours() else 'closed'}"
@@ -133,7 +176,7 @@ async def build_state_block(services: SimpleNamespace) -> str:
         f"daily loss cap {settings.daily_max_loss:,.0f} USD"
     )
 
-    async def _signal_line(symbol: str) -> str:
+    async def _symbol_lines(symbol: str) -> list[str]:
         try:
             bars = await loop.run_in_executor(
                 None,
@@ -142,15 +185,36 @@ async def build_state_block(services: SimpleNamespace) -> str:
             closes = [float(b["close"]) for b in bars]
             sig = generate_for(strategy_name, closes, settings)
             fast_name, slow_name = signal_param_names(strategy_name, settings)
-            return (
+            out = [
                 f"- Signal {symbol}: {sig.action} @ {_fmt(sig.price)} "
                 f"({fast_name}={_fmt(sig.fast_sma)}, {slow_name}={_fmt(sig.slow_sma)})"
-            )
+            ]
         except Exception as exc:  # noqa: BLE001 — one bad symbol must not block /ai
-            return f"- Signal {symbol}: unavailable ({exc})"
+            return [f"- Signal {symbol}: unavailable ({exc})"]
+
+        # Supplementary analysis (rule-based patterns + local ML) — must
+        # never take the signal line down with it.
+        try:
+            flags = analyze_patterns(bars)
+            if flags:
+                out.append(f"- Patterns {symbol}: {', '.join(flags[:5])}")
+        except Exception:  # noqa: BLE001 — analysis is advisory only
+            pass
+        try:
+            volumes = [float(b.get("volume") or 0) for b in bars]
+            ml_res = ml_analyze(closes, volumes)
+            if ml_res is not None:
+                ml_line = f"- ML {symbol}: P(up)={ml_res.p_up:.2f} · n={ml_res.n}"
+                if ml_res.holdout_n >= 10:
+                    ml_line += f" · walk-forward acc {ml_res.accuracy:.0%}"
+                out.append(ml_line)
+        except Exception:  # noqa: BLE001 — analysis is advisory only
+            pass
+        return out
 
     # All symbols fetch in parallel — serial Webull calls added seconds.
-    lines.extend(await asyncio.gather(*(_signal_line(s) for s in universe)))
+    for symbol_lines in await asyncio.gather(*(_symbol_lines(s) for s in universe)):
+        lines.extend(symbol_lines)
 
     try:
         events = store.recent_events(8)
@@ -423,6 +487,131 @@ async def cmd_research(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if len(answer) > 4000:
         answer = answer[:4000] + " …"
     await message.reply_text(answer)
+
+
+def _enabled(store, key: str, default: bool) -> bool:
+    """Read a boolean toggle: store override else the settings default."""
+    raw = store.get_state(key)
+    return default if raw not in {"0", "1"} else raw == "1"
+
+
+def next_briefing_run(now: datetime) -> datetime:
+    """Next 08:00 America/New_York strictly after `now`, skipping weekends."""
+    target = now.replace(hour=8, minute=0, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    while target.weekday() >= 5:
+        target += timedelta(days=1)
+    return target
+
+
+async def run_briefing(services: SimpleNamespace) -> str:
+    """Research-desk text for the pre-market brief (watchlist context only)."""
+    settings = services.settings
+    universe = services.store.get_symbols(settings.symbols)
+    now_ny = datetime.now(ZoneInfo("America/New_York"))
+    context_lines = [
+        f"US market session opens 09:30 New York (now {now_ny.strftime('%a %d %b %H:%M')} NY)."
+    ]
+    if universe:
+        for sym in universe[:6]:
+            try:
+                bars = await asyncio.wait_for(
+                    services.client.bars(sym, settings.timespan, 30),
+                    timeout=10,
+                )
+            except Exception as exc:  # noqa: BLE001 — one bad symbol must not kill the brief
+                context_lines.append(f"- {sym}: quotes unavailable ({exc})")
+                continue
+            closes = [float(b["close"]) for b in bars]
+            if len(closes) < 2:
+                continue
+            chg = closes[-1] / closes[-2] - 1
+            sig = generate_for(resolve_strategy(settings.strategy_name), closes, settings)
+            flags = analyze_patterns(bars)
+            flag_txt = f"; patterns: {', '.join(flags[:3])}" if flags else ""
+            context_lines.append(
+                f"- {sym}: last {closes[-1]:,.2f} ({chg:+.2%} vs prior bar) "
+                f"· {sig.action}{flag_txt}"
+            )
+    question = (
+        "Prepare today's pre-market research brief: market regime and the levels "
+        "that matter today, then top ideas from these watchlist reads:\n"
+        + "\n".join(context_lines)
+        + "\nKeep it under 700 words, ticker-level context, no trade plan."
+    )
+    text, _ = await researcher(settings.ai_key, question, settings)
+    return text or "(research returned no text)"
+
+
+async def briefing_loop(*, services: SimpleNamespace, send) -> None:
+    """Weekday 08:00 NY: auto-send the pre-market briefing DM (owner-gated)."""
+    settings = services.settings
+    store = services.store
+    while True:
+        now_ny = datetime.now(ZoneInfo("America/New_York"))
+        target = next_briefing_run(now_ny)
+        await asyncio.sleep(max((target - now_ny).total_seconds(), 0.0))
+        if settings.owner_id <= 0 or not settings.ai_key:
+            continue
+        if not _enabled(store, "briefing", settings.briefing):
+            store.log_event("briefing", "skipped (toggle off)")
+            continue
+        try:
+            text = await run_briefing(services)
+            await send(f"🌅 Pre-market briefing\n\n{text[:3900]}")
+            store.log_event("briefing", "sent")
+        except Exception as exc:  # noqa: BLE001 — a failed brief must not kill the loop
+            store.log_event("briefing_error", str(exc)[:200])
+
+
+async def maybe_autoresearch(
+    services: SimpleNamespace, symbol: str, move_pct: float, *, send
+) -> None:
+    """Event-driven deep dive after a big move — owner DM, guarded.
+
+    Guards: AI configured, /autoresearch on, once per symbol per NY
+    trading day, plus a global 30-minute quiet period between auto runs.
+    Cooldowns are stamped BEFORE the awaits so a burst of big moves
+    cannot stampede parallel researcher calls.
+    """
+    settings = services.settings
+    store = services.store
+    if not settings.ai_key:
+        return
+    if not _enabled(store, "autoresearch", settings.autoresearch):
+        store.log_event("autoresearch", f"{symbol}: skipped (toggle off)")
+        return
+    state = json.loads(store.get_state("_state") or "{}")
+    if state.get("_ai_busy"):
+        store.log_event("autoresearch", f"{symbol}: skipped (AI busy)")
+        return
+    day = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    if state.get(f"autoresearch_{symbol}") == day:
+        return  # already deep-dived this symbol today
+    now = time.monotonic()
+    last = state.get("autoresearch_last")
+    if last is not None and now - float(last) < 1800:
+        return  # global quiet period between auto deep-dives
+    state[f"autoresearch_{symbol}"] = day
+    state["autoresearch_last"] = now
+    store.set_state("_state", json.dumps(state))
+    store.log_event("autoresearch", f"{symbol}: triggered ({move_pct:+.1f}% move)")
+    try:
+        block = await asyncio.wait_for(build_state_block(services), timeout=35)
+        question = (
+            f"Your trading bot auto-researched {symbol} after a {move_pct:+.1f}% "
+            f"intraday move. Context:\n{block}\n\n"
+            f"Research this move: what likely drove it, whether it changes the "
+            f"thesis for {symbol} (and correlated watchlist names), the levels "
+            f"that matter next, and what would invalidate the move. "
+            f"Under 400 words, ticker-specific, no trade plan."
+        )
+        text, _ = await researcher(settings.ai_key, question, settings)
+        await send(f"🔬 Auto-research {symbol} ({move_pct:+.1f}%)\n\n{text[:3900]}")
+        store.log_event("autoresearch", f"{symbol}: done ({len(text)} chars)")
+    except Exception as exc:  # noqa: BLE001 — never break the trading loop
+        store.log_event("autoresearch_error", f"{symbol}: {exc}")
 
 
 async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -78,6 +78,9 @@ SQLite (events, orders, kill flag, day-start equity)
 | `/stats` | trading journal: win rate, expectancy, realized P&L, open lots |
 | *(any message)* | AI advisor replies with **live-state analysis** + trained knowledge — advisory only, never executes |
 | `/research <question>` | **Live web research** (OpenRouter web-search plugin) + sandbox state — needs `AI_WEB_SEARCH=1` |
+| `/patterns [SYM]` | **candlestick pattern scan** — doji/hammer/engulfing/breakouts/trend structure (owner) |
+| `/briefing on\|off` | weekday **08:00 New York auto pre-market research DM** (owner) |
+| `/autoresearch on\|off` | **event-driven deep dive** when a watchlist name moves ≥3% (owner) |
 | `/kill` | Halt trading **and cancel open orders** |
 | `/resume` | Clear the kill switch |
 
@@ -105,6 +108,37 @@ Configure it with three env vars (see `.env.example`):
 | `STOP_LOSS_PCT` | `2` | hard stop-loss % from entry (0 = off); `/risk stop` overrides |
 | `RENDER_API_KEY` | *(empty = off)* | Render API key (Account Settings → API Keys) enables **auto-persist** of universe changes |
 | `RENDER_SERVICE_ID` | *(empty = off)* | your service id from the Render dashboard URL (`svc-…`) |
+
+### Pattern analysis, local ML & auto-research (task-25)
+
+Three research layers that run **without any extra AI spend** unless
+fired:
+
+- **`/patterns [SYM]`** — pure-rule candlestick scan of the last ~60
+  bars: doji, hammer, shooting star, engulfing, 20-bar high/low
+  breakouts & proximity, HH/HL vs LH/LL structure, 5-bar surge/drop.
+- **AI state block** now includes `- Time:` (UTC + New York + session +
+  countdown to the next 09:30 open), `- Patterns SYM: …` and
+  `- ML SYM: P(up)=… walk-forward acc …` lines per watchlist symbol.
+  The local model is a **dependency-free logistic regression**
+  (`tradebot/ml.py` — 5 features, 70/30 walk-forward split, trained in
+  milliseconds; no scikit-learn so the 512 MB Render free instance
+  can't OOM). It is analysis only, never an order trigger.
+- **`/briefing on|off`** — weekdays at 08:00 New York the bot DMs a
+  research-desk pre-market brief: market regime + levels + watchlist
+  reads (last price, prior-bar change, signal, patterns) fed through
+  the researcher model. `BRIEFING=0` disables the default.
+- **`/autoresearch on|off`** — event-driven: any watchlist symbol whose
+  move vs the previous session close reaches **±3%**
+  (`AUTORESEARCH_MOVE_PCT`) fires an automatic deep dive DM: what drove
+  the move, whether the thesis changed, levels that matter, what would
+  invalidate it. Guarded by a per-symbol per-NY-day cooldown and a
+  global 30-minute quiet period, and it never runs concurrently with
+  `/ai`. `AUTORESEARCH=0` disables the default.
+
+Both toggles are store-first (persist in state.json), Render-synced to
+`BRIEFING`/`AUTORESEARCH` when configured, and the loops are plain
+asyncio tasks cancelled cleanly on shutdown.
 
 ### One rule — EMA(9/21) pullback (SMA removed)
 

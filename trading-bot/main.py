@@ -112,6 +112,9 @@ def main() -> int:
         ("risk", handlers.cmd_risk),
         ("stats", handlers.cmd_stats),
         ("strategy", handlers.cmd_strategy),
+        ("patterns", handlers.cmd_patterns),
+        ("briefing", handlers.cmd_briefing),
+        ("autoresearch", handlers.cmd_autoresearch),
         ("research", ai.cmd_research),
         ("lockstatus", auth.lock_status),
         ("setpasscode", auth.set_passcode),
@@ -170,6 +173,31 @@ def _make_post_init(executor: TradingExecutor, settings, store: Store):
             _daily_summary_loop(application, settings, store)
         )
         application.bot_data["_summary_task"] = summary_task
+        # Weekday 08:00 NY pre-market research briefing DM (task-25).
+        briefing_task = asyncio.create_task(
+            ai.briefing_loop(
+                services=application.bot_data.get("services"),
+                send=lambda text: application.bot.send_message(
+                    chat_id=settings.owner_id, text=text
+                ),
+            )
+        )
+        application.bot_data["_briefing_task"] = briefing_task
+        # Event-driven auto-research: executor fires this on >=3% moves.
+        async def _on_big_move(symbol: str, move_pct: float) -> None:
+            services = application.bot_data.get("services")
+            if services is None or settings.owner_id <= 0:
+                return
+            await ai.maybe_autoresearch(
+                services,
+                symbol,
+                move_pct,
+                send=lambda text: application.bot.send_message(
+                    chat_id=settings.owner_id, text=text
+                ),
+            )
+
+        executor.on_big_move = _on_big_move
         if store.killed:
             state = "Trading is HALTED — send /resume to arm."
         else:
@@ -197,13 +225,14 @@ def _make_post_shutdown(store: Store):
                 await asyncio.wait_for(task, timeout=5)
             except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
                 task.cancel()
-        summary_task = application.bot_data.get("_summary_task")
-        if summary_task is not None:
-            summary_task.cancel()
-            try:
-                await asyncio.wait_for(summary_task, timeout=3)
-            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
+        for task_key in ("_summary_task", "_briefing_task"):
+            bg_task = application.bot_data.get(task_key)
+            if bg_task is not None:
+                bg_task.cancel()
+                try:
+                    await asyncio.wait_for(bg_task, timeout=3)
+                except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
         store.log_event("shutdown", "bot shutting down")
         store.close()
 
