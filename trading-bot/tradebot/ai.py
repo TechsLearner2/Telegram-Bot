@@ -80,8 +80,21 @@ async def build_state_block(services: SimpleNamespace) -> str:
     loop = asyncio.get_running_loop()
     lines: list[str] = ["LIVE STATE — Webull SANDBOX paper account:"]
 
-    try:
-        equity = await loop.run_in_executor(None, services.client.balance)
+    async def _read(job):
+        """Run a sync client read off-loop; return the value or the error."""
+        try:
+            return await loop.run_in_executor(None, job)
+        except Exception as exc:  # noqa: BLE001 — advisory must degrade, not fail
+            return exc
+
+    equity_r, positions_r = await asyncio.gather(
+        _read(services.client.balance), _read(services.client.positions)
+    )
+
+    if isinstance(equity_r, Exception):
+        lines.append(f"- Equity: unavailable ({equity_r})")
+    else:
+        equity = equity_r
         day = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
         day_start = store.day_start_equity(day)
         if day_start is None:
@@ -91,11 +104,11 @@ async def build_state_block(services: SimpleNamespace) -> str:
                 f"- Equity: {_fmt(equity)} USD; daily P&L: {equity - day_start:+,.2f} "
                 f"(day start {_fmt(day_start)})"
             )
-    except Exception as exc:  # noqa: BLE001 — advisory must degrade, not fail
-        lines.append(f"- Equity: unavailable ({exc})")
 
-    try:
-        positions = await loop.run_in_executor(None, services.client.positions)
+    if isinstance(positions_r, Exception):
+        lines.append(f"- Positions: unavailable ({positions_r})")
+    else:
+        positions = positions_r
         if positions:
             lines.append(
                 "- Positions: "
@@ -103,8 +116,6 @@ async def build_state_block(services: SimpleNamespace) -> str:
             )
         else:
             lines.append("- Positions: none")
-    except Exception as exc:  # noqa: BLE001
-        lines.append(f"- Positions: unavailable ({exc})")
 
     lines.append(
         f"- Kill switch: {'ACTIVE (trading halted)' if store.killed else 'off'}; "
@@ -122,7 +133,7 @@ async def build_state_block(services: SimpleNamespace) -> str:
         f"daily loss cap {settings.daily_max_loss:,.0f} USD"
     )
 
-    for symbol in universe:
+    async def _signal_line(symbol: str) -> str:
         try:
             bars = await loop.run_in_executor(
                 None,
@@ -131,12 +142,15 @@ async def build_state_block(services: SimpleNamespace) -> str:
             closes = [float(b["close"]) for b in bars]
             sig = generate_for(strategy_name, closes, settings)
             fast_name, slow_name = signal_param_names(strategy_name, settings)
-            lines.append(
+            return (
                 f"- Signal {symbol}: {sig.action} @ {_fmt(sig.price)} "
                 f"({fast_name}={_fmt(sig.fast_sma)}, {slow_name}={_fmt(sig.slow_sma)})"
             )
         except Exception as exc:  # noqa: BLE001 — one bad symbol must not block /ai
-            lines.append(f"- Signal {symbol}: unavailable ({exc})")
+            return f"- Signal {symbol}: unavailable ({exc})"
+
+    # All symbols fetch in parallel — serial Webull calls added seconds.
+    lines.extend(await asyncio.gather(*(_signal_line(s) for s in universe)))
 
     try:
         events = store.recent_events(8)
@@ -241,26 +255,26 @@ async def build_ticker_block(services: SimpleNamespace, text: str) -> str:
     strategy_name = resolve_strategy(services.store, settings)
     fast_name, slow_name = signal_param_names(strategy_name, settings)
     lines = ["ON-DEMAND TICKER ANALYSIS (mentioned in your message, SANDBOX data):"]
-    for sym in tickers:
+
+    async def _ticker_line(sym: str) -> str:
         try:
             bars = await loop.run_in_executor(
                 None, lambda s=sym: services.client.bars(s, settings.timespan, settings.slow + 5)
             )
             closes = [float(b["close"]) for b in bars]
             if len(closes) < settings.slow + 1:
-                lines.append(
-                    f"- {sym}: not enough data ({len(closes)} bars < {settings.slow + 1})"
-                )
-                continue
+                return f"- {sym}: not enough data ({len(closes)} bars < {settings.slow + 1})"
             sig = generate_for(strategy_name, closes, settings)
             change = (closes[-1] / closes[0] - 1.0) * 100.0
-            lines.append(
+            return (
                 f"- {sym}: last {_fmt(closes[-1])} ({change:+.1f}% over {len(closes)} bars) "
                 f"→ {sig.action} ({fast_name}={_fmt(sig.fast_sma)}, "
                 f"{slow_name}={_fmt(sig.slow_sma)})"
             )
         except Exception as exc:  # noqa: BLE001 — one bad ticker must not block the answer
-            lines.append(f"- {sym}: no data ({exc})")
+            return f"- {sym}: no data ({exc})"
+
+    lines.extend(await asyncio.gather(*(_ticker_line(s) for s in tickers)))
     return "\n".join(lines)
 
 
@@ -438,9 +452,14 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             calls = {}
             services._ai_last_calls = calls
         now = time.monotonic()
-        if now - calls.get(user.id, 0.0) < cooldown:
+        last = calls.get(user.id, 0.0)
+        if now - last < cooldown:
             logger.info("AI cooldown active for user %s", user.id)
-            return
+            # Reply instead of dropping silently — a quiet bot reads as a
+            # delayed/dead bot, which is exactly what the owner complained about.
+            return await message.reply_text(
+                f"⏳ One question at a time — try again in {max(cooldown - (now - last), 1):.0f}s."
+            )
         calls[user.id] = now
 
     try:
