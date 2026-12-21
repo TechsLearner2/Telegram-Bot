@@ -77,6 +77,9 @@ def main() -> int:
     application = (
         ApplicationBuilder()
         .token(settings.telegram_token)
+        # Process up to 4 updates at once: a slow AI reply (state gather +
+        # model call, up to ~80s) must not queue commands and chat behind it.
+        .concurrent_updates(4)
         .post_init(_make_post_init(executor, settings, store))
         .post_shutdown(_make_post_shutdown(store))
         .build()

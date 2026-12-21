@@ -142,7 +142,7 @@ async def test_executor_is_never_touched_and_question_is_audited(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cooldown_silences_burst_messages(monkeypatch):
+async def test_cooldown_notifies_instead_of_dropping_bursts(monkeypatch):
     services = _services(ai_key="sk-test", ai_cooldown_seconds=60.0)
     ask = AsyncMock(return_value="ok")
     monkeypatch.setattr(ai, "ask_advisor", ask)
@@ -151,9 +151,13 @@ async def test_cooldown_silences_burst_messages(monkeypatch):
     await ai.text_message(first, _context(services))
     assert first.effective_message.reply_text.await_count == 1
 
+    # burst message gets a visible wait-notice (never a silent drop) and
+    # still must not reach the model
     second = _update(text="two")
     await ai.text_message(second, _context(services))
-    second.effective_message.reply_text.assert_not_awaited()
+    second.effective_message.reply_text.assert_awaited()
+    notice = second.effective_message.reply_text.await_args.args[0]
+    assert "try again in" in notice and "One question at a time" in notice
     assert ask.await_count == 1
 
 
