@@ -30,6 +30,7 @@ HELP_TEXT = (
     "/positions — open sandbox positions\n"
     "/log [n] — last n state changes (default 10)\n"
     "/chatlog [n] — read the stored conversation, user + bot (owner)\n"
+    "/learn — what the bot learned from your chats (owner)\n"
     "/backtest AAPL [fast] [slow] — SMA cross backtest with fees\n"
     "/symbols — active trading universe\n"
     "/watchlist — view or SET your whole list in one message (owner)\n"
@@ -320,6 +321,43 @@ async def cmd_chatlog(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             f"💬 Chat log ({omitted} older messages omitted — "
             "use /chatlog 10 for a shorter window):"
         )
+        pages = _split(lines, header)
+    for page in pages:
+        await update.effective_message.reply_text(page)
+
+
+async def cmd_learn(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: view learnings distilled from the chat log (daily digest)."""
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+    items = [text for _ts, text in services.store.recent_learnings(40)]
+    if not items:
+        return await update.effective_message.reply_text(
+            "🧠 No learnings yet — the daily digest reads the chat log at "
+            "21:00 New York and stores what it learns here."
+        )
+    lines = [f"• {text}" for text in items]
+    # Same newest-window paging idea as /chatlog: keep the last 3 pages.
+    def _split(rows: list[str], head: str) -> list[str]:
+        out: list[str] = []
+        current = head
+        for row in rows:
+            if len(current) + len(row) + 1 > 3900:
+                out.append(current)
+                current = row
+            else:
+                current += "\n" + row
+        out.append(current)
+        return out
+
+    omitted = 0
+    header = f"🧠 Learnings ({len(lines)}):"
+    pages = _split(lines, header)
+    while len(pages) > 3 and lines:
+        lines.pop(0)
+        omitted += 1
+        header = f"🧠 Learnings ({len(lines)}, {omitted} older omitted):"
         pages = _split(lines, header)
     for page in pages:
         await update.effective_message.reply_text(page)

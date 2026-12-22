@@ -147,7 +147,7 @@ async def test_autoresearch_skipped_without_ai_key(monkeypatch):
 
     async def fake_researcher(*args, **kwargs):
         researcher_calls.append(args)
-        return "DD", None
+        return "DD"
 
     monkeypatch.setattr(ai, "researcher", fake_researcher)
     sent = []
@@ -167,7 +167,7 @@ async def test_autoresearch_skipped_when_toggle_off(monkeypatch):
 
     async def fake_researcher(*args, **kwargs):
         researcher_calls.append(args)
-        return "DD", None
+        return "DD"
 
     monkeypatch.setattr(ai, "researcher", fake_researcher)
     sent = []
@@ -186,9 +186,10 @@ async def test_autoresearch_fires_once_then_global_cooldown(monkeypatch):
     services = _services(ai_key="sk-test", autoresearch=True)
     researcher_calls = []
 
-    async def fake_researcher(services_arg, question, settings_arg, **kwargs):
+    async def fake_researcher(services_arg, question, state_block, **kwargs):
+        assert hasattr(services_arg, "settings"), "must pass services, not ai_key"
         researcher_calls.append(question)
-        return "Deep dive text.", None
+        return "Deep dive text."
 
     monkeypatch.setattr(ai, "researcher", fake_researcher)
     sent = []
@@ -219,7 +220,7 @@ async def test_autoresearch_skipped_while_ai_busy(monkeypatch):
 
     async def fake_researcher(*args, **kwargs):
         researcher_calls.append(args)
-        return "DD", None
+        return "DD"
 
     monkeypatch.setattr(ai, "researcher", fake_researcher)
     sent = []
@@ -258,9 +259,11 @@ async def test_run_briefing_uses_watchlist_context(monkeypatch):
     services.store.set_symbols(["AAPL", "MSFT"])
     captured = {}
 
-    async def fake_researcher(services_arg, question, settings_arg, **kwargs):
+    async def fake_researcher(services_arg, question, state_block, **kwargs):
+        # regression: production used to pass ai_key here (crashed the brief)
+        assert hasattr(services_arg, "settings"), "must pass services, not ai_key"
         captured["question"] = question
-        return "Bullish pre-market.", None
+        return "Bullish pre-market."
 
     monkeypatch.setattr(ai, "researcher", fake_researcher)
     text = await ai.run_briefing(services)

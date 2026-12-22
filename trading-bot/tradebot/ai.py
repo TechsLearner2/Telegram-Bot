@@ -347,6 +347,37 @@ async def build_ticker_block(services: SimpleNamespace, text: str) -> str:
     return "\n".join(lines)
 
 
+def _format_learnings(store) -> str:
+    """Bounded rendering of the learning set (~2,500 chars max)."""
+    try:
+        rows = store.recent_learnings(40)
+    except Exception:  # noqa: BLE001 — learnings are advisory context
+        return ""
+    lines: list[str] = []
+    total = 0
+    for _ts, text in rows:
+        item = " ".join(str(text).split())[:200]
+        if not item:
+            continue
+        if total + len(item) > 2500:
+            break
+        lines.append(f"- {item}")
+        total += len(item)
+    return "\n".join(lines)
+
+
+def _system_content(services: SimpleNamespace) -> str:
+    """System prompt + durable learnings distilled from the chat log."""
+    content = system_prompt()
+    learnings = _format_learnings(services.store)
+    if learnings:
+        content += (
+            "\n\n=== LEARNINGS FROM THE OWNER'S CHAT (durable — follow them) ===\n"
+            + learnings
+        )
+    return content
+
+
 def _format_history(messages) -> str:
     """Recent thread for follow-up continuity — bounded plain text.
 
@@ -391,7 +422,7 @@ async def ask_advisor(
     payload = {
         "model": settings.ai_model,
         "messages": [
-            {"role": "system", "content": system_prompt()},
+            {"role": "system", "content": _system_content(services)},
             {"role": "user", "content": user_content},
         ],
         "max_tokens": 1600,
@@ -569,7 +600,7 @@ async def run_briefing(services: SimpleNamespace) -> str:
         + "\n".join(context_lines)
         + "\nKeep it under 700 words, ticker-level context, no trade plan."
     )
-    text, _ = await researcher(settings.ai_key, question, settings)
+    text = await researcher(services, question, "")
     return text or "(research returned no text)"
 
 
@@ -592,6 +623,120 @@ async def briefing_loop(*, services: SimpleNamespace, send) -> None:
             store.log_event("briefing", "sent")
         except Exception as exc:  # noqa: BLE001 — a failed brief must not kill the loop
             store.log_event("briefing_error", str(exc)[:200])
+
+
+def next_learning_run(now: datetime) -> datetime:
+    """Next daily learning digest at 21:00 America/New_York.
+
+    Every day (no weekend skip) — unlike the market-bound briefing,
+    conversations happen on weekends too.
+    """
+    target = now.replace(hour=21, minute=0, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return target
+
+
+def _parse_learnings(text: str) -> list[str] | None:
+    """Model digest output → learning items.
+
+    'NONE' → [] (nothing durable changed). No usable lines → None
+    (malformed — caller keeps the existing set instead of wiping it).
+    """
+    if not text or not text.strip():
+        return None
+    if text.strip().upper() == "NONE":
+        return []
+    items: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        for prefix in ("- ", "• ", "* ", "– "):
+            if s.startswith(prefix):
+                s = s[len(prefix) :].strip()
+                break
+        if s:
+            items.append(s[:300])
+    return items if items else None
+
+
+async def run_learning_digest(services: SimpleNamespace) -> tuple[list[str], int, bool]:
+    """Recursive pass: new chat window + current learnings → updated set.
+
+    Reads messages since the `learn_cursor` state key (newest 200),
+    shows the model BOTH the current learning set and the new transcript,
+    and stores its complete revised list — so each digest learns from the
+    previous one's output. Returns (items, messages_read, changed).
+
+    The cursor advances on every successful model call (NONE, malformed,
+    or updated) so the same window is never re-digested; a provider
+    failure raises before the advance and retries tomorrow. A malformed
+    answer keeps the existing learnings (never wipes on bad output).
+    """
+    store = services.store
+    cursor = int(store.get_state("learn_cursor") or 0)
+    rows = store.messages_since(cursor, 200)
+    if not rows:
+        return [], 0, False
+
+    transcript_lines = []
+    for _id, ts, _uid, role, text in rows:
+        stamp = datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
+        who = "Owner" if role == "user" else "Bot"
+        transcript_lines.append(f"[{stamp}] {who}: {' '.join(text.split())[:300]}")
+    transcript = "\n".join(transcript_lines)[:6000]
+    existing = _format_learnings(store) or "(none yet)"
+    question = (
+        "You maintain a durable LEARNINGS list for this trading bot. Read "
+        "the current list and the new conversation, then return the "
+        "COMPLETE updated list — one item per line, each starting with "
+        "'- '. Keep only durable facts: owner preferences, corrections the "
+        "owner made, standing instructions, recurring mistakes to avoid. "
+        "Merge, revise, or drop items the new conversation makes stale. "
+        "Max 30 items, max 160 chars each. If nothing durable changed, "
+        "reply with exactly: NONE\n\n"
+        f"CURRENT LEARNINGS:\n{existing}\n\n"
+        f"NEW CONVERSATION:\n{transcript}"
+    )
+    text = await ask_advisor(services, question, "")
+
+    max_id = rows[-1][0]
+    parsed = _parse_learnings(text)
+    old_items = [t for _ts, t in store.recent_learnings(40)]
+    if parsed is None:
+        store.set_state("learn_cursor", str(max_id))
+        store.log_event("learnings_error", f"malformed digest: {text[:150]!r}")
+        return old_items, len(rows), False
+    changed = bool(parsed) and parsed != old_items
+    if changed:
+        store.replace_learnings(parsed)
+    store.set_state("learn_cursor", str(max_id))
+    store.log_event(
+        "learnings",
+        f"digested {len(rows)} messages → {len(parsed)} learnings"
+        + (" (updated)" if changed else ""),
+    )
+    return parsed, len(rows), changed
+
+
+async def learning_loop(*, services: SimpleNamespace, send) -> None:
+    """Daily 21:00 NY: digest the chat log into learnings (recursive)."""
+    settings = services.settings
+    store = services.store
+    while True:
+        now_ny = datetime.now(ZoneInfo("America/New_York"))
+        target = next_learning_run(now_ny)
+        await asyncio.sleep(max((target - now_ny).total_seconds(), 0.0))
+        if settings.owner_id <= 0 or not settings.ai_key:
+            continue
+        try:
+            items, count, changed = await run_learning_digest(services)
+            if changed and count:
+                await send(
+                    f"🧠 Updated {len(items)} learnings from {count} new "
+                    "messages — /learn to view."
+                )
+        except Exception as exc:  # noqa: BLE001 — a failed digest must not kill the loop
+            store.log_event("learnings_error", str(exc)[:200])
 
 
 async def maybe_autoresearch(
@@ -636,7 +781,7 @@ async def maybe_autoresearch(
             f"that matter next, and what would invalidate the move. "
             f"Under 400 words, ticker-specific, no trade plan."
         )
-        text, _ = await researcher(settings.ai_key, question, settings)
+        text = await researcher(services, question, "")
         await send(f"🔬 Auto-research {symbol} ({move_pct:+.1f}%)\n\n{text[:3900]}")
         store.log_event("autoresearch", f"{symbol}: done ({len(text)} chars)")
     except Exception as exc:  # noqa: BLE001 — never break the trading loop

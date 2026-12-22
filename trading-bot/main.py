@@ -103,6 +103,7 @@ def main() -> int:
         ("positions", handlers.cmd_positions),
         ("log", handlers.cmd_log),
         ("chatlog", handlers.cmd_chatlog),
+        ("learn", handlers.cmd_learn),
         ("kill", handlers.cmd_kill),
         ("resume", handlers.cmd_resume),
         ("backtest", handlers.cmd_backtest),
@@ -184,6 +185,16 @@ def _make_post_init(executor: TradingExecutor, settings, store: Store):
             )
         )
         application.bot_data["_briefing_task"] = briefing_task
+        # Daily 21:00 NY recursive learning: chat log → learnings → prompt.
+        learning_task = asyncio.create_task(
+            ai.learning_loop(
+                services=application.bot_data.get("services"),
+                send=lambda text: application.bot.send_message(
+                    chat_id=settings.owner_id, text=text
+                ),
+            )
+        )
+        application.bot_data["_learning_task"] = learning_task
         # Event-driven auto-research: executor fires this on >=3% moves.
         async def _on_big_move(symbol: str, move_pct: float) -> None:
             services = application.bot_data.get("services")
@@ -226,7 +237,7 @@ def _make_post_shutdown(store: Store):
                 await asyncio.wait_for(task, timeout=5)
             except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
                 task.cancel()
-        for task_key in ("_summary_task", "_briefing_task"):
+        for task_key in ("_summary_task", "_briefing_task", "_learning_task"):
             bg_task = application.bot_data.get(task_key)
             if bg_task is not None:
                 bg_task.cancel()

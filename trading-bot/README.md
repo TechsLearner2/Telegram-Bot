@@ -149,6 +149,20 @@ follow-ups like "Why?" continue the previous explanation instead of
 starting fresh. Recording starts at the next deploy — the Bot API cannot
 fetch history from before the bot saw it.
 
+**Recursive learning.** Every day at 21:00 New York a digest pass reads
+the chat messages since its last run (cursor in state, newest 200) and
+asks the model to return the *complete updated* learning set — durable
+facts only: your preferences, corrections you made, standing
+instructions, recurring mistakes to avoid. Because the current learnings
+are fed back into the digest each time, every cycle merges into the
+previous one's output instead of starting over (stale items get revised
+or dropped). The set is capped at 40 items and injected into the system
+prompt of **every** future AI call as `LEARNINGS FROM THE OWNER'S CHAT`.
+Owner DM only fires when the set actually changed; `/learn` shows
+what's stored, `/chatlog` shows the raw conversation behind it. A
+malformed digest keeps the old learnings (never wipes on bad output),
+and provider failures retry the next day.
+
 ### One rule — EMA(9/21) pullback (SMA removed)
 
 The bot trades a **single live strategy** (SMA crossover was removed at

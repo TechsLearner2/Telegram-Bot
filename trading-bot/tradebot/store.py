@@ -67,6 +67,11 @@ CREATE TABLE IF NOT EXISTS messages (
     role TEXT NOT NULL,
     text TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS learnings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    text TEXT NOT NULL
+);
 """
 
 
@@ -118,7 +123,45 @@ class Store:
             ).fetchall()
         return [(row["ts"], row["user_id"], row["role"], row["text"]) for row in reversed(rows)]
 
-    # ── orders ────────────────────────────────────────────
+    def messages_since(
+        self, since_id: int = 0, limit: int = 200
+    ) -> list[tuple[int, float, int, str, str]]:
+        """Chat rows with id > since_id — newest `limit`, oldest first.
+
+        Feeds the recursive learning digest: the cursor (last digested
+        id) lives in state, so each pass reads only the new window.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, ts, user_id, role, text FROM messages"
+                " WHERE id > ? ORDER BY id DESC LIMIT ?",
+                (int(since_id), max(1, min(int(limit), 2000))),
+            ).fetchall()
+        return [
+            (row["id"], row["ts"], row["user_id"], row["role"], row["text"])
+            for row in reversed(rows)
+        ]
+
+    # ── learnings (recursive chat-log digest) ───────────────────────
+    def replace_learnings(self, texts: list[str]) -> None:
+        """Atomically swap the learning set (capped at 40 items)."""
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM learnings")
+            self._conn.executemany(
+                "INSERT INTO learnings (ts, text) VALUES (?, ?)",
+                [(time.time(), str(t)[:300]) for t in list(texts)[:40]],
+            )
+
+    def recent_learnings(self, limit: int = 40) -> list[tuple[float, str]]:
+        """Learnings, oldest first (build-up order), newest `limit`."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, text FROM learnings ORDER BY id DESC LIMIT ?",
+                (max(1, min(int(limit), 200)),),
+            ).fetchall()
+        return [(row["ts"], row["text"]) for row in reversed(rows)]
+
+    # ── orders ──────────────────────────────────────────────────────
     def order_history(self, limit: int = 1000) -> list:
         """Submitted fills, oldest first — feeds the /stats journal."""
         with self._lock:
