@@ -533,3 +533,11 @@ async def test_state_block_follows_active_strategy():
     assert "EMA9=" in block and "EMA21=" in block   # param text follows too
     assert "SMA(20/50)" not in block
     assert "Signal AAPL:" in block
+
+
+def test_system_prompt_forbids_fixed_symbol_claims():
+    """Regression: the advisor told the owner only AAPL/MSFT/NVDA were
+    permitted — /addsym allows any ticker up to max_universe (20)."""
+    prompt = ai.system_prompt()
+    assert "/addsym" in prompt
+    assert "NEVER tell the owner that only a fixed set" in prompt

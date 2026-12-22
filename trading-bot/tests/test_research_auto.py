@@ -268,3 +268,13 @@ async def test_run_briefing_uses_watchlist_context(monkeypatch):
     assert "pre-market research brief" in captured["question"]
     assert "AAPL" in captured["question"]
     assert "09:30 New York" in captured["question"]
+
+
+@pytest.mark.asyncio
+async def test_state_block_shows_universe_capacity():
+    services = _services(ai_key="sk-test")
+    block = await ai.build_state_block(services)
+    # 3 default symbols of a 20 cap, with the add command spelled out
+    assert "3/20" in block
+    assert "/addsym adds any ticker" in block
+    assert "AAPL, MSFT, NVDA" in block

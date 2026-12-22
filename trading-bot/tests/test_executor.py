@@ -482,3 +482,90 @@ async def test_on_big_move_hook_error_does_not_kill_cycle():
     assert summary["market_open"] is True
     kinds = [k for _t, k, _d in store.recent_events(50)]
     assert "big_move_error" in kinds
+
+
+# ── hotfix: production ISO bar times must never crash the cycle ──────
+# Exact format from the live error ping: could not convert string to
+# float: '2026-12-09T17:30:00.000+0000'
+
+ISO_T = "2026-12-09T17:30:00.000+0000"
+
+
+def test_bar_epoch_accepts_production_iso_string():
+    from datetime import datetime as _dt, timezone
+
+    from tradebot.executor import _bar_epoch
+
+    epoch = _bar_epoch(ISO_T)
+    assert epoch > 1e9
+    assert _dt.fromtimestamp(epoch, tz=timezone.utc) == _dt(
+        2026, 12, 9, 17, 30, tzinfo=timezone.utc
+    )
+
+
+def test_bar_epoch_never_raises_on_anything():
+    from tradebot.executor import _bar_epoch
+
+    for garbage in (None, "", "not-a-date", "2026-13-45T99:99:99", True, [1], {"t": 1}):
+        assert _bar_epoch(garbage) == 0.0
+    assert _bar_epoch(1765000000) == 1765000000.0
+    assert _bar_epoch(1765000000000) == 1765000000.0  # milliseconds → seconds
+
+
+def test_session_move_pct_with_iso_times_uses_prev_session():
+    from tradebot.executor import session_move_pct
+
+    stamps = [
+        "2026-12-15T16:00:00.000+0000",
+        "2026-12-15T17:00:00.000+0000",
+        "2026-12-15T18:00:00.000+0000",
+        "2026-12-15T19:00:00.000+0000",   # yesterday's session (before today's NY midnight)
+        "2026-12-16T14:30:00.000+0000",
+        "2026-12-16T16:00:00.000+0000",   # today
+    ]
+    closes = [100.0] * 4 + [103.0, 103.4]
+    bars = [
+        {"time": s, "open": c, "high": c, "low": c, "close": c, "volume": 1}
+        for s, c in zip(stamps, closes)
+    ]
+    # prev-session close = 100 → (103.4 / 100 - 1) = +3.4%
+    assert session_move_pct(bars, closes) == pytest.approx(3.4, abs=1e-6)
+
+
+def test_session_move_pct_garbage_times_fall_back_to_five_bar():
+    from tradebot.executor import session_move_pct
+
+    closes = [100.0] * 5 + [106.0]
+    bars = [{"time": "garbage", "close": c} for c in closes]
+    assert session_move_pct(bars, closes) == pytest.approx(6.0, abs=1e-9)
+
+
+@pytest.mark.asyncio
+async def test_cycle_survives_iso_bar_times():
+    """Regression: ISO time strings crashed session_move_pct BEFORE
+    generate_for — every cycle died pre-signal with the exact error ping
+    from production ('could not convert string to float: 2026-12-09T…')."""
+    store = Store(":memory:")
+    client = FakeClient(closes=[100.0] * 36)
+
+    def iso_bars(symbol, timespan, count):
+        return [
+            {"time": ISO_T, "open": c, "high": c, "low": c, "close": c, "volume": 1}
+            for c in client.closes
+        ]
+
+    client.bars = iso_bars
+    executor = _executor(_settings(), client, store)
+    fired = []
+
+    async def hook(symbol, move_pct):
+        fired.append(symbol)
+
+    executor.on_big_move = hook
+    summary = await executor.cycle()  # must not raise
+
+    assert summary["market_open"] is True
+    kinds = [k for _t, k, _d in store.recent_events(100)]
+    assert "cycle_error" not in kinds
+    assert "move_pct_error" not in kinds
+    assert not fired  # flat closes → 0% move → hook stays quiet

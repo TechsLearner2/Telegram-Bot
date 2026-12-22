@@ -31,17 +31,48 @@ ERROR_PING_THROTTLE = 1800.0
 AUTORESEARCH_MOVE_PCT = 3.0
 
 
+def _bar_epoch(raw) -> float:
+    """Bar `time` → epoch seconds. NEVER raises.
+
+    Production Webull bars carry ISO strings such as
+    '2026-12-09T17:30:00.000+0000' (this exact format crashed the cycle
+    before this helper existed); fixtures carry ints; a broken value must
+    degrade to 0.0 (fallback path), never kill the trading loop.
+    """
+    if isinstance(raw, bool):
+        return 0.0
+    if isinstance(raw, (int, float)):
+        epoch = float(raw)
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return 0.0
+        try:
+            epoch = float(s)
+        except ValueError:
+            try:
+                normalized = s.replace("+0000", "+00:00").replace("Z", "+00:00")
+                epoch = datetime.fromisoformat(normalized).timestamp()
+            except ValueError:
+                return 0.0
+    else:
+        return 0.0
+    if epoch >= 1e11:  # milliseconds → seconds
+        epoch /= 1000.0
+    return epoch
+
+
 def session_move_pct(bars: list, closes: list[float]) -> float:
     """% move of the latest close vs the previous session close.
 
-    Bar `time` is a Webull epoch (>= 1e9): the reference is the last
-    close strictly before today's NY midnight. Epoch-less fixtures fall
-    back to the 5-bar change.
+    Total function: with a parseable bar time (epoch seconds/ms or ISO)
+    the reference is the last close strictly before today's NY midnight;
+    otherwise falls back to the 5-bar change. Never raises.
     """
     if not closes:
         return 0.0
     if len(closes) >= 6:
-        epoch = float((bars[-1] or {}).get("time") or 0)
+        epoch = _bar_epoch((bars[-1] or {}).get("time"))
         if epoch >= 1e9:
             ny = datetime.fromtimestamp(epoch, tz=NEW_YORK)
             boundary = datetime(ny.year, ny.month, ny.day, tzinfo=NEW_YORK).timestamp()
@@ -49,7 +80,7 @@ def session_move_pct(bars: list, closes: list[float]) -> float:
                 (
                     float(b["close"])
                     for b in reversed(bars)
-                    if float((b or {}).get("time") or 0) < boundary
+                    if _bar_epoch((b or {}).get("time")) < boundary
                     and float((b or {}).get("close") or 0) > 0
                 ),
                 None,
@@ -209,7 +240,11 @@ class TradingExecutor:
             # the threshold fires the hook main() wired to
             # ai.maybe_autoresearch (guarded there: toggle + cooldowns).
             if self.on_big_move is not None:
-                move = session_move_pct(bars, closes)
+                try:
+                    move = session_move_pct(bars, closes)
+                except Exception as move_exc:  # noqa: BLE001 — trading must not die here
+                    move = 0.0
+                    self.store.log_event("move_pct_error", str(move_exc)[:200])
                 if abs(move) >= AUTORESEARCH_MOVE_PCT:
                     try:
                         await self.on_big_move(symbol, move)
