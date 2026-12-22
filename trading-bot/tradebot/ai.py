@@ -58,7 +58,11 @@ SYSTEM_PROMPT = (
     "orders.\n"
     "4. Short and plain: a Telegram message of a few lines. Lead with the direct "
     "answer to the owner's question.\n"
-    "5. Observations on paper trades, not licensed financial advice."
+    "5. Observations on paper trades, not licensed financial advice.\n"
+    "6. The trading universe is owner-editable: /addsym adds any US ticker "
+    "and /delsym removes one, up to the max shown in the live state "
+    "(20 by default). NEVER tell the owner that only a fixed set of symbols "
+    "is permitted or that other stocks cannot be added."
 )
 
 NOT_CONFIGURED = (
@@ -168,7 +172,8 @@ async def build_state_block(services: SimpleNamespace) -> str:
     strategy_name = resolve_strategy(store, settings)
     lines.append(
         f"- Strategy: {strategy_label(strategy_name, settings)} on {settings.timespan}; "
-        f"symbols: {', '.join(universe)}"
+        f"symbols: {', '.join(universe)} "
+        f"({len(universe)}/{settings.max_universe} — /addsym adds any ticker)"
     )
     lines.append(
         f"- Risk limits: max {settings.max_positions} positions, "
