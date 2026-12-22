@@ -541,3 +541,91 @@ def test_system_prompt_forbids_fixed_symbol_claims():
     prompt = ai.system_prompt()
     assert "/addsym" in prompt
     assert "NEVER tell the owner that only a fixed set" in prompt
+
+
+# ── chat log recording + follow-up memory ────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_text_message_records_user_and_bot_rows(monkeypatch):
+    services = _services(ai_key="sk-test", ai_cooldown_seconds=0.0)
+    monkeypatch.setattr(ai, "ask_advisor", AsyncMock(return_value="Answer text."))
+    update = _update(text="why is it HOLD?")
+    await ai.text_message(update, _context(services))
+
+    text = await _reply_text(update)
+    assert text == "Answer text."
+    rows = services.store.recent_messages(10)
+    assert len(rows) == 2
+    assert rows[0][2] == "user" and rows[0][3] == "why is it HOLD?"
+    assert rows[1][2] == "bot" and rows[1][3] == "Answer text."
+
+
+@pytest.mark.asyncio
+async def test_text_message_passes_prior_thread_as_history(monkeypatch):
+    services = _services(ai_key="sk-test", ai_cooldown_seconds=0.0)
+    captured = {}
+
+    async def fake_ask(services_arg, question, state_block, **kwargs):
+        captured["history"] = kwargs.get("history", "")
+        return "Because no dip yet."
+
+    monkeypatch.setattr(ai, "ask_advisor", fake_ask)
+
+    await ai.text_message(_update(text="why HOLD?"), _context(services))
+    first_history = captured["history"]
+    assert first_history == ""  # nothing logged yet at snapshot time
+
+    await ai.text_message(_update(text="and when?"), _context(services))
+    second_history = captured["history"]
+    assert "why HOLD?" in second_history       # prior owner message
+    assert "Because no dip yet." in second_history  # prior bot reply
+    assert "and when?" not in second_history   # snapshot precedes logging
+
+
+@pytest.mark.asyncio
+async def test_failed_ai_reply_is_still_logged_as_bot_row(monkeypatch):
+    services = _services(ai_key="sk-test", ai_cooldown_seconds=0.0)
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("model down")
+
+    monkeypatch.setattr(ai, "ask_advisor", boom)
+    update = _update(text="hello?")
+    await ai.text_message(update, _context(services))
+    text = await _reply_text(update)
+    assert "AI request failed" in text
+    rows = services.store.recent_messages(10)
+    assert rows[-1][2] == "bot"
+    assert "AI request failed" in rows[-1][3]
+
+
+@pytest.mark.asyncio
+async def test_ask_advisor_injects_history_section():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "ok"}}]}
+        )
+
+    services = _services(ai_key="sk-or-secret", ai_model="test/model")
+    await ai.ask_advisor(
+        services,
+        "and now?",
+        "LIVE STATE — fake",
+        history="Owner: why HOLD?\nBot: No dip yet.",
+        transport=httpx.MockTransport(handler),
+    )
+    content = seen["body"]["messages"][1]["content"]
+    assert "RECENT CONVERSATION" in content
+    assert "Owner: why HOLD?" in content
+    assert "No dip yet." in content
+    assert "OWNER QUESTION: and now?" in content
+
+    # without history the section must be absent
+    await ai.ask_advisor(
+        services, "q", "state", transport=httpx.MockTransport(handler)
+    )
+    assert "RECENT CONVERSATION" not in seen["body"]["messages"][1]["content"]

@@ -29,6 +29,7 @@ HELP_TEXT = (
     "/status — mode, equity, daily P&L, risk state\n"
     "/positions — open sandbox positions\n"
     "/log [n] — last n state changes (default 10)\n"
+    "/chatlog [n] — read the stored conversation, user + bot (owner)\n"
     "/backtest AAPL [fast] [slow] — SMA cross backtest with fees\n"
     "/symbols — active trading universe\n"
     "/watchlist — view or SET your whole list in one message (owner)\n"
@@ -268,6 +269,60 @@ async def cmd_log(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         for ts, kind, detail in events
     ]
     await update.effective_message.reply_text("Recent events:\n" + "\n".join(lines))
+
+
+async def cmd_chatlog(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: read back the stored conversation (user messages + bot replies)."""
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+    try:
+        limit = int(context.args[0]) if context.args else 20
+    except ValueError:
+        limit = 20
+    limit = max(1, min(limit, 100))
+    rows = services.store.recent_messages(limit)
+    if not rows:
+        return await update.effective_message.reply_text(
+            "No chat log yet — messages are recorded from the next deploy onward."
+        )
+    lines = []
+    for ts, _uid, role, text in rows:
+        stamp = datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
+        who = "You" if role == "user" else "Bot"
+        body = text.replace("\n", " ").strip()[:500]
+        lines.append(f"[{stamp}] {who}: {body}")
+
+    # Telegram caps messages at 4096 chars: keep the NEWEST lines that fit
+    # in at most 3 pages (chronological within the window) and say how many
+    # older ones were omitted — showing the oldest page of a long log would
+    # hide exactly what the owner asked to see. Page count is measured with
+    # the real splitter (a char budget alone undercounts break waste).
+    def _split(rows: list[str], head: str) -> list[str]:
+        out: list[str] = []
+        current = head
+        for row in rows:
+            if len(current) + len(row) + 1 > 3900:
+                out.append(current)
+                current = row
+            else:
+                current += "\n" + row
+        out.append(current)
+        return out
+
+    omitted = 0
+    header = f"💬 Chat log (last {len(lines)}):"
+    pages = _split(lines, header)
+    while len(pages) > 3 and lines:
+        lines.pop(0)
+        omitted += 1
+        header = (
+            f"💬 Chat log ({omitted} older messages omitted — "
+            "use /chatlog 10 for a shorter window):"
+        )
+        pages = _split(lines, header)
+    for page in pages:
+        await update.effective_message.reply_text(page)
 
 
 async def cmd_kill(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

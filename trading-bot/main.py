@@ -102,6 +102,7 @@ def main() -> int:
         ("status", handlers.cmd_status),
         ("positions", handlers.cmd_positions),
         ("log", handlers.cmd_log),
+        ("chatlog", handlers.cmd_chatlog),
         ("kill", handlers.cmd_kill),
         ("resume", handlers.cmd_resume),
         ("backtest", handlers.cmd_backtest),
