@@ -837,3 +837,62 @@ async def test_briefing_and_autoresearch_denied_for_non_owner():
     text = await _reply_text(update)
     assert text == "Not authorized."
     assert services.store.get_state("briefing") is None
+
+
+@pytest.mark.asyncio
+async def test_chatlog_requires_owner():
+    services = _services()
+    update = _update(uid=999)
+    await handlers.cmd_chatlog(update, _context(services))
+    text = await _reply_text(update)
+    assert text == "Not authorized."
+
+
+@pytest.mark.asyncio
+async def test_chatlog_empty_state_points_at_next_deploy():
+    services = _services()
+    update = _update()
+    await handlers.cmd_chatlog(update, _context(services))
+    text = await _reply_text(update)
+    assert "No chat log yet" in text
+
+
+@pytest.mark.asyncio
+async def test_chatlog_shows_stored_conversation():
+    services = _services()
+    services.store.log_message(OWNER, "user", "why is it HOLD?")
+    services.store.log_message(OWNER, "bot", "No pullback to EMA9 yet.")
+    update = _update()
+    await handlers.cmd_chatlog(update, _context(services, ["5"]))
+    text = await _reply_text(update)
+    assert "Chat log (last 2)" in text
+    assert "You: why is it HOLD?" in text
+    assert "Bot: No pullback to EMA9 yet." in text
+
+
+@pytest.mark.asyncio
+async def test_chatlog_limit_clamped_to_100_and_paged():
+    services = _services()
+    for i in range(150):
+        # 500-char bodies force real paging (100 lines ≫ one 3900-char message)
+        services.store.log_message(OWNER, "user", f"m{i} " + "x" * 500)
+    update = _update()
+    await handlers.cmd_chatlog(update, _context(services, ["99999"]))
+    calls = update.effective_message.reply_text.await_args_list
+    assert 1 <= len(calls) <= 3  # at most 3 pages, no extra note needed
+    joined = "\n".join(c.args[0] for c in calls)
+    assert "m149" in joined       # the NEWEST message is always shown
+    assert "omitted" in calls[0].args[0]  # older window dropped, stated
+    assert "m50" not in joined    # oldest of the 100 falls outside the window
+    # exactly the newest 100 were requested; nothing beyond it exists
+    assert "m150" not in joined
+
+
+@pytest.mark.asyncio
+async def test_chatlog_bad_arg_falls_back_to_default():
+    services = _services()
+    services.store.log_message(OWNER, "user", "hello")
+    update = _update()
+    await handlers.cmd_chatlog(update, _context(services, ["abc"]))
+    text = await _reply_text(update)
+    assert "hello" in text

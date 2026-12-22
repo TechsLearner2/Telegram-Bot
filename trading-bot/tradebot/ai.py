@@ -347,12 +347,30 @@ async def build_ticker_block(services: SimpleNamespace, text: str) -> str:
     return "\n".join(lines)
 
 
+def _format_history(messages) -> str:
+    """Recent thread for follow-up continuity — bounded plain text.
+
+    Cap keeps the prompt small: at most ~1800 chars, 300 per message.
+    """
+    lines: list[str] = []
+    total = 0
+    for _ts, _uid, role, text in messages:
+        who = "Owner" if role == "user" else "Bot"
+        line = f"{who}: {text[:300]}"
+        if total + len(line) > 1800:
+            break
+        lines.append(line)
+        total += len(line)
+    return "\n".join(lines)
+
+
 async def ask_advisor(
     services: SimpleNamespace,
     question: str,
     state_block: str,
     *,
     research: bool = False,
+    history: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> str:
     """One chat-completions call, with a single retry on empty content.
@@ -364,11 +382,17 @@ async def ask_advisor(
     key), and if still empty raise a message that names the fix.
     """
     settings = services.settings
+    user_content = f"{state_block}\n\nOWNER QUESTION: {question}"
+    if history:
+        user_content = (
+            "RECENT CONVERSATION (follow-up context — the current question "
+            f"is not part of it):\n{history}\n\n{user_content}"
+        )
     payload = {
         "model": settings.ai_model,
         "messages": [
             {"role": "system", "content": system_prompt()},
-            {"role": "user", "content": f"{state_block}\n\nOWNER QUESTION: {question}"},
+            {"role": "user", "content": user_content},
         ],
         "max_tokens": 1600,
         "temperature": 0.3,
@@ -636,8 +660,27 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     text = (message.text or "").strip()
     if not text:
         return
+
+    # Snapshot the thread BEFORE logging this question so the history
+    # handed to the model never duplicates the message being asked.
+    history = _format_history(services.store.recent_messages(10))
+
+    async def _reply(reply_text: str, **kwargs):
+        """Send AND record — every bot utterance lands in the chat log."""
+        result = await message.reply_text(reply_text, **kwargs)
+        try:
+            services.store.log_message(user.id, "bot", reply_text)
+        except Exception:  # noqa: BLE001 — logging must never break the chat
+            logger.warning("could not log bot reply", exc_info=True)
+        return result
+
+    try:
+        services.store.log_message(user.id, "user", text)
+    except Exception:  # noqa: BLE001 — logging must never block the reply
+        logger.warning("could not log user message", exc_info=True)
+
     if not services.settings.ai_key:
-        return await message.reply_text(NOT_CONFIGURED, parse_mode="Markdown")
+        return await _reply(NOT_CONFIGURED, parse_mode="Markdown")
 
     cooldown = services.settings.ai_cooldown_seconds
     if cooldown > 0:
@@ -651,7 +694,7 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             logger.info("AI cooldown active for user %s", user.id)
             # Reply instead of dropping silently — a quiet bot reads as a
             # delayed/dead bot, which is exactly what the owner complained about.
-            return await message.reply_text(
+            return await _reply(
                 f"⏳ One question at a time — try again in {max(cooldown - (now - last), 1):.0f}s."
             )
         calls[user.id] = now
@@ -673,23 +716,23 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         extra = await build_ticker_block(services, text)
         if extra:
             state_block = state_block + "\n" + extra
-        answer = await ask_advisor(services, text, state_block)
+        answer = await ask_advisor(services, text, state_block, history=history)
     except (asyncio.TimeoutError, TimeoutError):
         logger.warning("AI state gathering timed out after %.0fs", STATE_TIMEOUT_SECONDS)
-        return await message.reply_text(
+        return await _reply(
             "🤖 AI request timed out while gathering live state — the sandbox API "
             "may be slow; try again in a moment."
         )
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         logger.warning("AI provider HTTP %s", status)
-        return await message.reply_text(
+        return await _reply(
             f"🤖 AI request failed (HTTP {status}) — check AI_KEY / AI_BASE_URL / AI_MODEL."
         )
     except Exception as exc:  # noqa: BLE001 — one failed question must not crash the bot
         logger.exception("AI request failed")
-        return await message.reply_text(f"🤖 AI request failed: {str(exc)[:300]}")
+        return await _reply(f"🤖 AI request failed: {str(exc)[:300]}")
 
     if len(answer) > 4000:
         answer = answer[:4000] + " …"
-    await message.reply_text(answer)
+    await _reply(answer)

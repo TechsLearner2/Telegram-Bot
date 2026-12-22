@@ -60,6 +60,13 @@ CREATE TABLE IF NOT EXISTS breach_logs (
     detail TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    user_id INTEGER NOT NULL DEFAULT 0,
+    role TEXT NOT NULL,
+    text TEXT NOT NULL
+);
 """
 
 
@@ -88,6 +95,28 @@ class Store:
                 (max(1, min(limit, 200)),),
             ).fetchall()
         return [(row["ts"], row["kind"], row["detail"]) for row in reversed(rows)]
+
+    # ── chat log (user messages + bot replies) ──────────────────────
+    def log_message(self, user_id: int, role: str, text: str) -> None:
+        """One conversation row ('user' | 'bot'). Retention: newest 2000."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO messages (ts, user_id, role, text) VALUES (?, ?, ?, ?)",
+                (time.time(), int(user_id), role, text[:4000]),
+            )
+            self._conn.execute(
+                "DELETE FROM messages WHERE id NOT IN "
+                "(SELECT id FROM messages ORDER BY id DESC LIMIT 2000)"
+            )
+
+    def recent_messages(self, limit: int = 20) -> list[tuple[float, int, str, str]]:
+        """Newest `limit` chat rows, oldest first — feeds /chatlog + AI memory."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, user_id, role, text FROM messages ORDER BY id DESC LIMIT ?",
+                (max(1, min(int(limit), 2000)),),
+            ).fetchall()
+        return [(row["ts"], row["user_id"], row["role"], row["text"]) for row in reversed(rows)]
 
     # ── orders ────────────────────────────────────────────
     def order_history(self, limit: int = 1000) -> list:

@@ -140,6 +140,15 @@ Both toggles are store-first (persist in state.json), Render-synced to
 `BRIEFING`/`AUTORESEARCH` when configured, and the loops are plain
 asyncio tasks cancelled cleanly on shutdown.
 
+**Chat log & memory.** Every plain message and every bot reply is stored
+in SQLite (newest 2,000 rows kept) — `/chatlog [n]` reads the
+conversation back inside Telegram (owner-only, plain text, paged to
+respect the 4096-char message cap). The advisor also sees the recent
+thread (~last 10 messages, bounded to ~1,800 chars) on every reply, so
+follow-ups like "Why?" continue the previous explanation instead of
+starting fresh. Recording starts at the next deploy — the Bot API cannot
+fetch history from before the bot saw it.
+
 ### One rule — EMA(9/21) pullback (SMA removed)
 
 The bot trades a **single live strategy** (SMA crossover was removed at
