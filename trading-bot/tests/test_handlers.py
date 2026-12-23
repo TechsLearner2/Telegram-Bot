@@ -938,3 +938,23 @@ async def test_accounts_command_owner_only():
     update.effective_user.id = 999
     await handlers.cmd_accounts(update, _context(_services()))
     assert "not authorized" in (await _reply_text(update)).lower()
+
+
+@pytest.mark.asyncio
+async def test_accounts_hint_when_no_account_holds_positions():
+    """All five fresh (the actual Dec-24 state): the listing must say the
+    app is likely on a different Webull user instead of hinting a pin."""
+    services = _services()
+    services.client.list_accounts = lambda: [
+        {"accountId": "acct-1", "equity": 1_000_000.0,
+         "equity_err": "", "positions": {}, "pos_err": ""},
+        {"accountId": "acct-2", "equity": 1_000_000.0,
+         "equity_err": "", "positions": {}, "pos_err": ""},
+    ]
+    services.client.resolve_account = lambda: "acct-1"
+    update = _update()
+    await handlers.cmd_accounts(update, _context(services))
+    text = await _reply_text(update)
+    assert "None of these accounts holds ANY position" in text
+    assert "different Webull user" in text
+    assert "likely your app's" not in text
