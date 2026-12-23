@@ -450,3 +450,48 @@ def test_place_with_error_code_is_rejected_despite_http_200():
     ok, body = client.place(orders)
     assert ok is False
     assert rejection_reason(body) == "limit price far from market"
+
+
+# ── account pin + /accounts listing ─────────────────────────────────
+
+
+def test_resolve_account_honors_pinned_env_id():
+    """WEBULL_ACCOUNT_ID pin wins even when the list would return nothing
+    or a different first account — bot and app must watch the same money."""
+    settings = _settings(webull_account_id="PINNED-ACCT-9")
+    client = WebullPaperClient(settings, sdk=_fake_sdk())
+    client._sdk["trade"].account_v2.get_account_list = lambda: FakeRes(200, [])
+    assert client.resolve_account() == "PINNED-ACCT-9"
+    # cached on second call
+    assert client.resolve_account() == "PINNED-ACCT-9"
+
+
+def test_resolve_account_ignores_blank_pin():
+    settings = _settings(webull_account_id="   ")
+    client = WebullPaperClient(settings, sdk=_fake_sdk())
+    assert client.resolve_account() == "acct-1"  # falls back to first listed
+
+
+def test_list_accounts_reports_ids_and_equity():
+    client = WebullPaperClient(_settings(), sdk=_fake_sdk())
+
+    class MultiAcc:
+        def get_account_list(self):
+            return FakeRes(
+                200,
+                [
+                    {"accountId": "acct-1"},
+                    {"accountId": "acct-2", "accountType": "demo"},
+                    {"no_id": True},
+                    "garbage",
+                ],
+            )
+
+        def get_account_balance(self, account_id):
+            return FakeRes(200, {"totalAsset": "999984.4"})
+
+    client._sdk["trade"].account_v2 = MultiAcc()
+    out = client.list_accounts()
+    assert [a["accountId"] for a in out] == ["acct-1", "acct-2"]
+    assert out[0]["equity"] == 999984.4
+    assert out[1]["type"] == "demo"

@@ -27,6 +27,7 @@ HELP_TEXT = (
     "\n"
     "*Commands*\n"
     "/status — mode, equity, daily P&L, risk state\n"
+    "/accounts — list sandbox accounts (match the app, pin the right one)\n"
     "/positions — open sandbox positions\n"
     "/log [n] — last n state changes (default 10)\n"
     "/chatlog [n] — read the stored conversation, user + bot (owner)\n"
@@ -228,7 +229,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     resolve = getattr(services.client, "resolve_account", None)
     if callable(resolve):
         try:
-            acct_line = f"Account: {resolve()}\n"
+            pinned = " (pinned)" if getattr(settings, "webull_account_id", "") else ""
+            acct_line = f"Account: {resolve()}{pinned}\n"
         except Exception:  # noqa: BLE001 — diagnostic only
             acct_line = ""
 
@@ -248,6 +250,54 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"Positions: {pos_line}"
     )
     await update.effective_message.reply_text(text, parse_mode="Markdown")
+
+
+async def cmd_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: list sandbox accounts so app-vs-bot mismatches are visible."""
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+    message = update.effective_message
+    if message is None:
+        return
+    try:
+        accounts = await asyncio.get_running_loop().run_in_executor(
+            None, services.client.list_accounts
+        )
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger(__name__).warning("accounts failed: %s", exc)
+        return await message.reply_text(f"⚠️ Could not list accounts: {exc}")
+    if not accounts:
+        return await message.reply_text(
+            "No sandbox accounts returned for these credentials."
+        )
+    current = ""
+    resolve = getattr(services.client, "resolve_account", None)
+    if callable(resolve):
+        try:
+            current = await asyncio.get_running_loop().run_in_executor(
+                None, resolve
+            )
+        except Exception:  # noqa: BLE001
+            current = ""
+    lines = ["🏦 *Sandbox accounts* (bot credentials)", ""]
+    for i, acc in enumerate(accounts, 1):
+        aid = str(acc.get("accountId", "?"))
+        mark = "  ← bot uses" if aid == current else ""
+        eq = acc.get("equity")
+        eq_s = f" · equity {eq:,.2f}" if isinstance(eq, (int, float)) else ""
+        lines.append(f"{i}) `{aid}`{eq_s}{mark}")
+    lines += ["", f"Bot resolves: `{current}`"]
+    if len(accounts) > 1:
+        lines += [
+            "",
+            "App showing a different account? Send me its id — I'll pin it "
+            "via `WEBULL_ACCOUNT_ID` so bot and app watch the same money.",
+        ]
+    text = "\n".join(lines)
+    if len(text) > 3900:
+        text = text[:3900]
+    await message.reply_text(text, parse_mode="Markdown")
 
 
 async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

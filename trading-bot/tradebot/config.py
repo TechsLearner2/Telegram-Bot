@@ -67,6 +67,7 @@ class Settings:
     owner_id: int = 0
     webull_app_key: str = ""
     webull_app_secret: str = ""
+    webull_account_id: str = ""   # optional pin — else first account returned
     region: str = "my"
     environment: str = "sandbox"
     sandbox_host: str = ""
@@ -139,6 +140,8 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
             "in the Webull Developer Console (paperTrade / UAT)"
         )
 
+    account_id = _env(env, "WEBULL_ACCOUNT_ID", "").strip()
+
     environment = _env(env, "WEBULL_ENVIRONMENT", "sandbox").lower()
     if environment not in _SANDBOX_ALIASES:
         raise ValueError(
@@ -183,6 +186,7 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
         owner_id=owner_id,
         webull_app_key=app_key,
         webull_app_secret=app_secret,
+        webull_account_id=account_id,
         region=region,
         environment="sandbox",
         sandbox_host=SANDBOX_HOSTS[region],
