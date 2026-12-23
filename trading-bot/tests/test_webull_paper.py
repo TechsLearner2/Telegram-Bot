@@ -358,3 +358,52 @@ def test_watchlist_garbage_body_raises():
     client = _wl_client("unexpected-shape")
     with pytest.raises(PaperTradingError, match="cannot parse watchlists"):
         client.list_watchlists()
+
+
+# ── shape-tolerant rows (repeat-"submitted" bug regression) ──────────
+
+
+def test_rows_handles_every_known_wrap():
+    from tradebot.webull_paper import _rows
+
+    assert _rows([{"a": 1}, "junk"]) == [{"a": 1}]
+    assert _rows({"data": [{"a": 1}]}) == [{"a": 1}]
+    assert _rows({"data": {"list": [{"a": 1}]}}) == [{"a": 1}]
+    assert _rows({"data": {"rows": [{"a": 1}]}}) == [{"a": 1}]
+    # dict-of-rows fallback (iteration order preserved)
+    assert _rows({"data": {"NVDA": {"symbol": "NVDA"}}}) == [{"symbol": "NVDA"}]
+    # non-lists and garbage → empty, never a crash, never dict keys
+    assert _rows({"data": {"list": "nope"}}) == []
+    assert _rows({"data": [1, "x", {"ok": 1}]}) == [{"ok": 1}]
+    assert _rows(None) == []
+    assert _rows("junk") == []
+    assert _rows(42) == []
+
+
+def test_positions_parses_wrapped_data_list_payload():
+    """Regression: production wrapped rows in data.list — the old parser
+    iterated dict KEYS, got no dict rows, returned {} forever, and the
+    executor re-bought every cycle ('submitted' DM spam)."""
+    client = WebullPaperClient(_settings(), sdk=_fake_sdk())
+    client._sdk["trade"].account_v2.position_body = {
+        "code": 0,
+        "data": {"list": [{"symbol": "NVDA", "position": "7"}]},
+    }
+    assert client.positions() == {"NVDA": 7.0}
+
+
+def test_positions_accepts_ticker_symbol_and_quantity_aliases():
+    client = WebullPaperClient(_settings(), sdk=_fake_sdk())
+    client._sdk["trade"].account_v2.position_body = {
+        "data": [{"tickerSymbol": "nvda", "quantity": "3.5"}],
+    }
+    assert client.positions() == {"NVDA": 3.5}
+
+
+def test_open_orders_parses_wrapped_payload():
+    client = WebullPaperClient(_settings(), sdk=_fake_sdk())
+    client._sdk["trade"].order_v3.open_body = {
+        "data": {"list": [{"tickerSymbol": "NVDA", "orderId": "o1"}]},
+    }
+    orders = client.open_orders()
+    assert orders == [{"tickerSymbol": "NVDA", "orderId": "o1"}]

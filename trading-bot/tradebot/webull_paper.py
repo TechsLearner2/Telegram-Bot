@@ -164,6 +164,33 @@ def _require_ok(res: Any, what: str) -> Any:
     return _json_body(res)
 
 
+def _rows(body) -> list[dict]:
+    """Rows from any known list-payload shape.
+
+    Webull wraps lists inconsistently across endpoints and SDK versions
+    (bare list, data: [...], data: {list: [...]}, dict-of-rows). The old
+    code only handled the bare list — a dict `data` made iteration yield
+    KEYS, every row failed the isinstance check, and positions()/orders()
+    silently returned empty forever (which re-armed entry every cycle).
+    """
+    if isinstance(body, list):
+        return [r for r in body if isinstance(r, dict)]
+    if not isinstance(body, dict):
+        return []
+    data = body.get("data")
+    if isinstance(data, list):
+        return [r for r in data if isinstance(r, dict)]
+    if isinstance(data, dict):
+        for key in ("list", "rows", "data", "orders", "positions"):
+            val = data.get(key)
+            if isinstance(val, list):
+                return [r for r in val if isinstance(r, dict)]
+        dict_rows = [v for v in data.values() if isinstance(v, dict)]
+        if dict_rows:
+            return dict_rows
+    return []
+
+
 class WebullPaperClient:
     """Thin wrapper over the official SDK, injectable for tests."""
 
@@ -259,17 +286,26 @@ class WebullPaperClient:
         return parse_balance(body)
 
     def positions(self) -> dict[str, float]:
-        """Open positions as {symbol: quantity}."""
+        """Open positions as {symbol: quantity} — shape-tolerant."""
         account_id = self.resolve_account()
         res = self._sdk["trade"].account_v2.get_account_position(account_id)
         body = _require_ok(res, "get_account_position")
-        rows = body if isinstance(body, list) else (body or {}).get("data") or []
         out: dict[str, float] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            symbol = row.get("symbol") or row.get("tickerSymbol")
-            qty = row.get("position") or row.get("quantity") or row.get("qty")
+        for row in _rows(body):
+            symbol = (
+                row.get("symbol")
+                or row.get("tickerSymbol")
+                or row.get("ticker")
+            )
+            qty = (
+                row.get("position")
+                if row.get("position") is not None
+                else row.get("quantity")
+                if row.get("quantity") is not None
+                else row.get("qty")
+                if row.get("qty") is not None
+                else row.get("holdPosition")
+            )
             if symbol and qty is not None:
                 try:
                     quantity = float(qty)
@@ -283,8 +319,7 @@ class WebullPaperClient:
         account_id = self.resolve_account()
         res = self._sdk["trade"].order_v3.get_order_open(account_id)
         body = _require_ok(res, "get_order_open")
-        rows = body if isinstance(body, list) else (body or {}).get("data") or []
-        return [row for row in rows if isinstance(row, dict)]
+        return _rows(body)
 
     # ── market data ───────────────────────────────────────
     def bars(self, symbol: str, timespan: str, count: int) -> list[dict[str, Any]]:

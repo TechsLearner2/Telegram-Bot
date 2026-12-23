@@ -30,6 +30,11 @@ ERROR_PING_THROTTLE = 1800.0
 # Auto-research trigger: |move| beyond this % fires on_big_move (deep dive).
 AUTORESEARCH_MOVE_PCT = 3.0
 
+# Re-buy guard: never submit a BUY for the same symbol within this window.
+# A BUY signal spans many cycles; if the position feed ever misses a fill,
+# this makes a repeat submission impossible (belt to parsing's braces).
+ENTRY_REBUY_COOLDOWN = 900.0
+
 
 def _bar_epoch(raw) -> float:
     """Bar `time` → epoch seconds. NEVER raises.
@@ -167,9 +172,12 @@ class TradingExecutor:
 
         open_orders = await loop.run_in_executor(None, self.client.open_orders)
         pending_symbols = {
-            str(o.get("symbol", "")).upper()
-            for o in open_orders
-            if o.get("symbol")
+            str(sym).upper()
+            for sym in (
+                o.get("symbol") or o.get("tickerSymbol") or o.get("ticker")
+                for o in open_orders
+            )
+            if sym
         }
 
         # Equity-relative caps (/risk overrides → env → fixed $ fallbacks).
@@ -285,6 +293,16 @@ class TradingExecutor:
                         continue
 
             if signal.action == BUY and symbol not in positions:
+                # Re-buy guard: a BUY signal spans many cycles — never
+                # re-submit the same symbol inside the cooldown window
+                # even if positions()/open_orders() miss the prior fill.
+                last_buy = float(self.store.get_state(f"last_buy_{symbol}") or 0.0)
+                if time.time() - last_buy < ENTRY_REBUY_COOLDOWN:
+                    if ping:
+                        await self._notify(ping)
+                        ping = None
+                    summary["actions"].append(f"cooldown BUY {symbol}")
+                    continue
                 decision = check_entry(
                     settings=eff,
                     killed=self.store.killed,
@@ -309,6 +327,7 @@ class TradingExecutor:
                 summary["actions"].append(result)
                 if result.startswith("submitted"):
                     self.store.set_state(f"entry_price_{symbol}", str(signal.price))
+                    self.store.set_state(f"last_buy_{symbol}", str(time.time()))
 
             elif signal.action == SELL and symbol in positions:
                 decision = check_exit(
