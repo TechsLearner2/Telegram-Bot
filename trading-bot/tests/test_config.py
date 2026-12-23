@@ -122,3 +122,26 @@ def test_research_toggles_default_on_and_env_off():
     on = load_settings(_env(BRIEFING="1", AUTORESEARCH="1"))
     assert on.briefing is True
     assert on.autoresearch is True
+
+
+def test_readiness_gate_thresholds_default_and_env():
+    settings = load_settings(_env())
+    assert settings.ready_min_trades == 30
+    assert settings.ready_min_win_rate == 45.0
+    assert settings.ready_min_expectancy == 0.0
+    assert settings.ready_min_profit_factor == 1.1
+    assert settings.ready_max_dd_pct == 10.0
+    assert settings.ready_min_days == 14
+
+    tuned = load_settings(
+        _env(
+            READY_MIN_TRADES="5",
+            READY_MIN_WIN_RATE="40",
+            READY_MAX_DD_PCT="25",
+            READY_MIN_DAYS="7",
+        )
+    )
+    assert tuned.ready_min_trades == 5
+    assert tuned.ready_min_win_rate == 40.0
+    assert tuned.ready_max_dd_pct == 25.0
+    assert tuned.ready_min_days == 7

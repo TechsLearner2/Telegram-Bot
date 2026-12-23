@@ -106,6 +106,13 @@ class Settings:
     # /autoresearch; store overrides these boot defaults)
     briefing: bool = True        # weekday 08:00 NY pre-market research DM
     autoresearch: bool = True    # research WHY when a symbol moves >= 3%
+    # Paper→live readiness gates (/readiness) — tunable via READY_* env:
+    ready_min_trades: int = 30
+    ready_min_win_rate: float = 45.0
+    ready_min_expectancy: float = 0.0
+    ready_min_profit_factor: float = 1.1
+    ready_max_dd_pct: float = 10.0
+    ready_min_days: int = 14
     # ADHITHIYA-style passcode lock (empty = lock off → owner-only, as before)
     bot_passcode: str = ""
     max_passcode_attempts: int = 5
@@ -207,6 +214,12 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
         ai_web_search=_env(env, "AI_WEB_SEARCH", "").strip().lower() in {"1", "true", "yes", "on"},
         briefing=_env(env, "BRIEFING", "1").strip().lower() in {"1", "true", "yes", "on"},
         autoresearch=_env(env, "AUTORESEARCH", "1").strip().lower() in {"1", "true", "yes", "on"},
+        ready_min_trades=_env_int(env, "READY_MIN_TRADES", 30),
+        ready_min_win_rate=_env_float(env, "READY_MIN_WIN_RATE", 45.0),
+        ready_min_expectancy=_env_float(env, "READY_MIN_EXPECTANCY", 0.0),
+        ready_min_profit_factor=_env_float(env, "READY_MIN_PROFIT_FACTOR", 1.1),
+        ready_max_dd_pct=_env_float(env, "READY_MAX_DD_PCT", 10.0),
+        ready_min_days=_env_int(env, "READY_MIN_DAYS", 14),
         bot_passcode=_env(env, "BOT_PASSCODE"),
         max_passcode_attempts=max(1, _env_int(env, "PASSCODE_MAX_ATTEMPTS", 5)),
         passcode_lockout_seconds=max(30, _env_int(env, "PASSCODE_LOCKOUT_SECONDS", 900)),

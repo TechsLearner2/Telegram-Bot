@@ -113,6 +113,7 @@ def main() -> int:
         ("delsym", handlers.cmd_delsym),
         ("risk", handlers.cmd_risk),
         ("stats", handlers.cmd_stats),
+        ("readiness", handlers.cmd_readiness),
         ("strategy", handlers.cmd_strategy),
         ("patterns", handlers.cmd_patterns),
         ("briefing", handlers.cmd_briefing),
