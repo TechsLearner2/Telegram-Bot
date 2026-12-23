@@ -285,9 +285,31 @@ async def cmd_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         aid = str(acc.get("accountId", "?"))
         mark = "  ← bot uses" if aid == current else ""
         eq = acc.get("equity")
-        eq_s = f" · equity {eq:,.2f}" if isinstance(eq, (int, float)) else ""
-        lines.append(f"{i}) `{aid}`{eq_s}{mark}")
+        if isinstance(eq, (int, float)):
+            eq_s = f" · equity {eq:,.2f}"
+        else:
+            err = str(acc.get("equity_err") or "")
+            eq_s = f" · equity unavailable ({err})" if err else ""
+        pos = acc.get("positions")
+        pos_s = ""
+        if isinstance(pos, dict) and pos:
+            pos_s = " · positions: " + ", ".join(
+                f"{s} x{q:g}" for s, q in pos.items()
+            )
+        lines.append(f"{i}) `{aid}`{eq_s}{pos_s}{mark}")
     lines += ["", f"Bot resolves: `{current}`"]
+    holders = [
+        a for a in accounts
+        if isinstance(a.get("positions"), dict) and a["positions"]
+    ]
+    if len(holders) == 1:
+        hid = str(holders[0].get("accountId", ""))
+        if hid and hid != current:
+            lines += [
+                "",
+                f"👉 Exactly one account holds positions — likely your app's: `{hid}`",
+                f"   Pin it: `WEBULL_ACCOUNT_ID={hid}`",
+            ]
     if len(accounts) > 1:
         lines += [
             "",

@@ -330,16 +330,23 @@ class WebullPaperClient:
             if not account_id:
                 continue
             equity: Any = ""
+            equity_err = ""
             try:
                 bres = self._sdk["trade"].account_v2.get_account_balance(account_id)
                 equity = parse_balance(_json_body(bres))
-            except Exception:  # noqa: BLE001 — one bad balance must not kill the list
-                equity = ""
+            except Exception as exc:  # noqa: BLE001 — one bad balance must not kill the list
+                equity_err = str(exc)[:80]
+            try:
+                positions = self._positions_for(account_id)
+            except Exception:  # noqa: BLE001
+                positions = {}
             out.append(
                 {
                     "accountId": account_id,
                     "type": str(acc.get("accountType") or acc.get("type") or ""),
                     "equity": equity,
+                    "equity_err": equity_err,
+                    "positions": positions,
                 }
             )
         return out
@@ -351,9 +358,8 @@ class WebullPaperClient:
         body = _require_ok(res, "get_account_balance")
         return parse_balance(body)
 
-    def positions(self) -> dict[str, float]:
-        """Open positions as {symbol: quantity} — shape-tolerant."""
-        account_id = self.resolve_account()
+    def _positions_for(self, account_id: str) -> dict[str, float]:
+        """Open positions of ONE account — shape-tolerant."""
         res = self._sdk["trade"].account_v2.get_account_position(account_id)
         body = _require_ok(res, "get_account_position")
         out: dict[str, float] = {}
@@ -380,6 +386,10 @@ class WebullPaperClient:
                 if quantity > 0:
                     out[str(symbol).upper()] = quantity
         return out
+
+    def positions(self) -> dict[str, float]:
+        """Open positions of the resolved account as {symbol: quantity}."""
+        return self._positions_for(self.resolve_account())
 
     def open_orders(self) -> list[dict[str, Any]]:
         account_id = self.resolve_account()
