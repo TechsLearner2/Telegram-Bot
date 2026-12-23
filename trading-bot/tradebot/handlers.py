@@ -289,13 +289,18 @@ async def cmd_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             eq_s = f" · equity {eq:,.2f}"
         else:
             err = str(acc.get("equity_err") or "")
-            eq_s = f" · equity unavailable ({err})" if err else ""
+            # backticks: the payload repr contains _key_ names that
+            # Markdown would render as italics and mangle
+            eq_s = f" · equity unavailable (`{err}`)" if err else ""
         pos = acc.get("positions")
         pos_s = ""
+        pos_err = str(acc.get("pos_err") or "")
         if isinstance(pos, dict) and pos:
             pos_s = " · positions: " + ", ".join(
                 f"{s} x{q:g}" for s, q in pos.items()
             )
+        elif pos_err:
+            pos_s = f" · positions unavailable (`{pos_err}`)"
         lines.append(f"{i}) `{aid}`{eq_s}{pos_s}{mark}")
     lines += ["", f"Bot resolves: `{current}`"]
     holders = [

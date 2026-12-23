@@ -42,6 +42,16 @@ _BALANCE_KEYS = (
 )
 
 
+def _number(val) -> float | None:
+    """Float from a possibly-stringy payload value, else None."""
+    if val is None:
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def _first_number(source: dict) -> float | None:
     for key in _BALANCE_KEYS:
         val = source.get(key)
@@ -80,6 +90,12 @@ def parse_balance(body) -> float:
                     return float(val)
                 except (TypeError, ValueError):
                     continue
+        # Account variant without any net-liquidation key (seen live on one
+        # of five sandbox accounts): cash + position market value = equity.
+        cash = _number(body.get("total_cash_balance"))
+        if cash is not None:
+            market = _number(body.get("total_market_value")) or 0.0
+            return cash + market
     raise PaperTradingError(f"cannot parse balance from {body!r}")
 
 
@@ -213,10 +229,36 @@ def _rows(body) -> list[dict]:
             val = data.get(key)
             if isinstance(val, list):
                 return [r for r in val if isinstance(r, dict)]
-        dict_rows = [v for v in data.values() if isinstance(v, dict)]
-        if dict_rows:
-            return dict_rows
+            if isinstance(val, dict):
+                rows = _dict_rows(val)
+                if rows:
+                    return rows
+        rows = _dict_rows(data)
+        if rows:
+            return rows
     return []
+
+
+def _dict_rows(mapping: dict) -> list[dict]:
+    """dict-of-rows → row list; ticker-shaped KEYS become the row symbol.
+
+    Payloads like ``data: {"NVDA": {"position": "10"}}`` carry the symbol
+    as the KEY — the row dicts lack a symbol field, so positions() used to
+    drop them silently (bot blind to its own holding).
+    """
+    rows: list[dict] = []
+    for key, val in mapping.items():
+        if not isinstance(val, dict):
+            continue
+        if not any(k in val for k in ("symbol", "tickerSymbol", "ticker")):
+            sk = str(key)
+            core = sk.replace(".", "").replace("-", "")
+            # UPPERCASE ticker shape only — wrapper keys like "data" or
+            # "summary" must never become fake symbols.
+            if core.isalpha() and len(sk) <= 6 and sk == sk.upper():
+                val = {**val, "symbol": sk}
+        rows.append(val)
+    return rows
 
 
 class WebullPaperClient:
@@ -335,11 +377,12 @@ class WebullPaperClient:
                 bres = self._sdk["trade"].account_v2.get_account_balance(account_id)
                 equity = parse_balance(_json_body(bres))
             except Exception as exc:  # noqa: BLE001 — one bad balance must not kill the list
-                equity_err = str(exc)[:80]
+                equity_err = str(exc)[:400]
+            pos_err = ""
             try:
                 positions = self._positions_for(account_id)
-            except Exception:  # noqa: BLE001
-                positions = {}
+            except Exception as exc:  # noqa: BLE001
+                positions, pos_err = {}, str(exc)[:400]
             out.append(
                 {
                     "accountId": account_id,
@@ -347,6 +390,7 @@ class WebullPaperClient:
                     "equity": equity,
                     "equity_err": equity_err,
                     "positions": positions,
+                    "pos_err": pos_err,
                 }
             )
         return out

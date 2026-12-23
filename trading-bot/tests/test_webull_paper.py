@@ -513,3 +513,76 @@ def test_list_accounts_reports_ids_equity_positions_and_errors():
 def test_positions_wrapper_still_reads_resolved_account():
     client = WebullPaperClient(_settings(), sdk=_fake_sdk())
     assert client.positions() == {"AAPL": 12.0}
+
+
+# ── account-#2 shapes: cash+market balance, symbol-as-key positions ─
+
+
+def test_parse_balance_cash_plus_market_value_shape():
+    """Account #2 of five: NO net-liquidation key at all — only
+    total_cash_balance + total_market_value (position value)."""
+    from tradebot.webull_paper import parse_balance
+
+    body = {
+        "total_asset_currency": "USD",
+        "total_market_value": "1362.00",
+        "total_cash_balance": "998622.40",
+    }
+    assert parse_balance(body) == 999984.40
+
+
+def test_parse_balance_prefers_net_liq_over_cash_sum():
+    from tradebot.webull_paper import parse_balance
+
+    body = {
+        "total_net_liquidation_value": "1000000.00",
+        "total_market_value": "0.00",
+        "total_cash_balance": "1000000.00",
+    }
+    assert parse_balance(body) == 1_000_000.0
+
+
+def test_rows_symbol_comes_from_dict_key():
+    from tradebot.webull_paper import _rows
+
+    body = {"data": {"NVDA": {"position": "10"}}}
+    rows = _rows(body)
+    assert rows == [{"position": "10", "symbol": "NVDA"}]
+
+
+def test_rows_nested_positions_dict_extracted():
+    from tradebot.webull_paper import _rows
+
+    body = {"data": {"positions": {"NVDA": {"position": "10"}}}}
+    rows = _rows(body)
+    assert len(rows) == 1
+    assert rows[0]["symbol"] == "NVDA"
+    assert rows[0]["position"] == "10"
+
+
+def test_rows_wrapper_keys_never_become_symbols():
+    from tradebot.webull_paper import _rows
+
+    body = {"data": {"data": {"list": [{"symbol": "AAPL"}]}}}
+    rows = _rows(body)
+    assert all(r.get("symbol") != "DATA" for r in rows)
+
+
+def test_list_accounts_surfaces_position_errors():
+    client = WebullPaperClient(_settings(), sdk=_fake_sdk())
+
+    class PosBoom:
+        def get_account_list(self):
+            return FakeRes(200, [{"accountId": "acct-1"}])
+
+        def get_account_balance(self, account_id):
+            return FakeRes(200, {"totalAsset": "1000000"})
+
+        def get_account_position(self, account_id):
+            raise RuntimeError("position endpoint down")
+
+    client._sdk["trade"].account_v2 = PosBoom()
+    out = client.list_accounts()
+    assert out[0]["positions"] == {}
+    assert "position endpoint down" in out[0]["pos_err"]
+    assert out[0]["equity"] == 1000000.0  # balance still reported
