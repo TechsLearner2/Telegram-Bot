@@ -913,9 +913,10 @@ async def test_accounts_command_lists_and_marks_current():
     services = _services()
     services.client.list_accounts = lambda: [
         {"accountId": "acct-1", "equity": 1_000_000.0,
-         "equity_err": "", "positions": {}},
+         "equity_err": "", "positions": {}, "pos_err": ""},
         {"accountId": "acct-2", "equity": "",
-         "equity_err": "unexpected account", "positions": {"NVDA": 10.0}},
+         "equity_err": "unexpected account", "positions": {"NVDA": 10.0},
+         "pos_err": ""},
     ]
     services.client.resolve_account = lambda: "acct-1"
     update = _update()
@@ -925,6 +926,7 @@ async def test_accounts_command_lists_and_marks_current():
     assert "bot uses" in text
     assert "positions: NVDA x10" in text          # smoking gun
     assert "equity unavailable" in text           # failure surfaced, not hidden
+    assert "`unexpected account`" in text         # backticked: Markdown-safe
     assert "likely your app's" in text           # auto-hint (only holder)
     assert "WEBULL_ACCOUNT_ID=acct-2" in text    # ready-to-copy pin
     assert text.index("acct-1") < text.index("acct-2")
