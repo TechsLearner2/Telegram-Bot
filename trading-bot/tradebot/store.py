@@ -161,6 +161,36 @@ class Store:
             ).fetchall()
         return [(row["ts"], row["text"]) for row in reversed(rows)]
 
+    def day_start_series(self) -> list[tuple[str, float]]:
+        """All day-start equity snapshots, oldest first (drawdown math)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key, value FROM state WHERE key LIKE 'day_start_equity:%'"
+                " ORDER BY key ASC"
+            ).fetchall()
+        out: list[tuple[str, float]] = []
+        for row in rows:
+            try:
+                out.append((row["key"].split(":", 1)[1], float(row["value"])))
+            except (ValueError, IndexError):
+                continue
+        return out
+
+    def oldest_event_ts(self) -> float | None:
+        """When the event log started — paper-age gate for /readiness."""
+        with self._lock:
+            row = self._conn.execute("SELECT MIN(ts) AS t FROM events").fetchone()
+        return float(row["t"]) if row and row["t"] is not None else None
+
+    def count_events_like(self, kind: str, needle: str) -> int:
+        """Exact count of events of `kind` whose detail contains `needle`."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM events WHERE kind = ? AND detail LIKE ?",
+                (kind, f"%{needle}%"),
+            ).fetchone()
+        return int(row["c"])
+
     # ── orders ──────────────────────────────────────────────────────
     def order_history(self, limit: int = 1000) -> list:
         """Submitted fills, oldest first — feeds the /stats journal."""

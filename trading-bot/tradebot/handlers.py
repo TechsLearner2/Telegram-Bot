@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from telegram import Update
 from telegram.ext import ContextTypes
 
-from . import auth
+from . import auth, verify
 from .backtest import run_backtest
 from .patterns import analyze as analyze_patterns
 from .risk import resolve_caps
@@ -38,6 +38,7 @@ HELP_TEXT = (
     "/strategy [ema921] — view/confirm the live strategy (owner)\n"
     "/risk — view/set % risk caps + stop-loss (owner)\n"
     "/stats — trading journal: win rate, expectancy, P&L\n"
+    "/readiness — paper→live gate: 7 PASS/FAIL thresholds (owner)\n"
     "/addsym TSLA [AMD …] · /delsym TSLA — trade ANY stock (owner)\n"
     "/kill — halt trading + cancel open orders (owner)\n"
     "/resume — clear the kill switch (owner)\n"
@@ -891,53 +892,20 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not rows:
         return await update.effective_message.reply_text("📊 No orders yet — nothing to journal.")
 
-    lots: dict[str, list[list[float]]] = {}
-    realized: list[tuple[float, str]] = []
-    for row in rows:
-        sym = str(row["symbol"])
-        side = str(row["side"])
-        qty = float(row["quantity"])
-        price = float(row["price"])
-        if side == "BUY":
-            lots.setdefault(sym, []).append([qty, price])
-        elif side == "SELL" and qty > 0:
-            queue = lots.setdefault(sym, [])
-            remaining = qty
-            sell_pnl = 0.0
-            while remaining > 1e-6 and queue:
-                lot = queue[0]
-                take = min(remaining, lot[0])
-                sell_pnl += (price - lot[1]) * take
-                lot[0] -= take
-                remaining -= take
-                if lot[0] <= 1e-6:
-                    queue.pop(0)
-            realized.append((sell_pnl, sym))  # one journal trade per SELL
-
-    open_lots = [
-        (sym, lot[0], lot[1])
-        for sym, queue in lots.items()
-        for lot in queue
-        if lot[0] > 1e-6
-    ]
+    # FIFO journal shared with /readiness — one implementation, two views.
+    m = verify.journal_metrics(services.store)
+    realized = m["realized"]
+    open_lots = m["open_lots"]
     lines = ["📊 *Trading journal*"]
     if realized:
-        wins = [p for p, _ in realized if p > 0]
-        losses = [p for p, _ in realized if p < 0]
-        flats = [p for p, _ in realized if p == 0]
-        total = sum(p for p, _ in realized)
-        n = len(realized)
-        avg_win = sum(wins) / len(wins) if wins else 0.0
-        avg_loss = sum(losses) / len(losses) if losses else 0.0
-        best = max(realized, key=lambda t: t[0])
-        worst = min(realized, key=lambda t: t[0])
         lines += [
-            f"Closed trades: {n} · win rate {100.0 * len(wins) / n:.0f}% "
-            f"({len(wins)}W/{len(losses)}L/{len(flats)}E)",
-            f"Avg win {avg_win:+,.2f} · avg loss {avg_loss:+,.2f} · "
-            f"expectancy {total / n:+,.2f}/trade",
-            f"Realized P&L: {total:+,.2f} USD",
-            f"Best: {best[0]:+,.2f} ({best[1]}) · Worst: {worst[0]:+,.2f} ({worst[1]})",
+            f"Closed trades: {m['n']} · win rate {m['win_rate']:.0f}% "
+            f"({m['wins']}W/{m['losses']}L/{m['flats']}E)",
+            f"Avg win {m['avg_win']:+,.2f} · avg loss {m['avg_loss']:+,.2f} · "
+            f"expectancy {m['expectancy']:+,.2f}/trade",
+            f"Realized P&L: {m['total']:+,.2f} USD",
+            f"Best: {m['best'][0]:+,.2f} ({m['best'][1]}) · "
+            f"Worst: {m['worst'][0]:+,.2f} ({m['worst'][1]})",
         ]
     else:
         lines.append("No closed trades yet — open lots only.")
@@ -950,6 +918,20 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
     lines.append("_Paper only — expectancy is a sample statistic, not a promise._")
     await update.effective_message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+async def cmd_readiness(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: paper→live readiness report card (seven gated thresholds)."""
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+    try:
+        text = verify.build_report(services)
+    except Exception as exc:  # noqa: BLE001 — report must never crash the bot
+        return await update.effective_message.reply_text(
+            f"❌ Readiness check failed: {str(exc)[:200]}"
+        )
+    await update.effective_message.reply_text(text)
 
 
 async def cmd_strategy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

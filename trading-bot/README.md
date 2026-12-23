@@ -76,7 +76,7 @@ SQLite (events, orders, kill flag, day-start equity)
 | `/strategy [ema921]` | view/confirm the live strategy (owner) — EMA(9/21) pullback, the only rule |
 | `/risk [trade\|daily\|stop <pct>]` | view/set **equity-% risk caps** + stop-loss (owner) |
 | `/stats` | trading journal: win rate, expectancy, realized P&L, open lots |
-| *(any message)* | AI advisor replies with **live-state analysis** + trained knowledge — advisory only, never executes |
+| `/readiness` | **paper→live gate**: 7 PASS/FAIL thresholds + go-live checklist (owner) |\n| *(any message)* | AI advisor replies with **live-state analysis** + trained knowledge — advisory only, never executes |
 | `/research <question>` | **Live web research** (OpenRouter web-search plugin) + sandbox state — needs `AI_WEB_SEARCH=1` |
 | `/patterns [SYM]` | **candlestick pattern scan** — doji/hammer/engulfing/breakouts/trend structure (owner) |
 | `/briefing on\|off` | weekday **08:00 New York auto pre-market research DM** (owner) |
@@ -148,6 +148,15 @@ thread (~last 10 messages, bounded to ~1,800 chars) on every reply, so
 follow-ups like "Why?" continue the previous explanation instead of
 starting fresh. Recording starts at the next deploy — the Bot API cannot
 fetch history from before the bot saw it.
+
+**Paper→live verification (`/readiness`).** Before any live money,
+one report card answers "is the record good enough?": seven gates —
+closed trades ≥30, win rate ≥45%, expectancy >$0/trade, profit factor
+≥1.10, max drawdown ≤10%, paper age ≥14 days, zero daily-loss-cap
+breaches — each PASS/FAIL with its own fix hint, all tunable via
+`READY_*` env vars. Plus a go-live checklist (risk caps, concrete
+AI_MODEL, sandbox-only build, owner confirmations). Verdict is
+honest: gates measure what happened on paper, never what will happen.
 
 **Recursive learning.** Every day at 21:00 New York a digest pass reads
 the chat messages since its last run (cursor in state, newest 200) and
