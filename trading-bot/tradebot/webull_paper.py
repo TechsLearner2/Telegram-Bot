@@ -264,6 +264,10 @@ class WebullPaperClient:
     def resolve_account(self) -> str:
         if self._account_id:
             return self._account_id
+        pinned = (getattr(self.settings, "webull_account_id", "") or "").strip()
+        if pinned:
+            self._account_id = pinned
+            return pinned
         res = self._sdk["trade"].account_v2.get_account_list()
         body = _require_ok(res, "get_account_list")
         accounts = body if isinstance(body, list) else (body or {}).get("data") or []
@@ -304,6 +308,40 @@ class WebullPaperClient:
             sym = str(row.get("symbol") or row.get("ticker") or "").strip().upper()
             if sym and sym not in out:
                 out.append(sym)
+        return out
+
+    def list_accounts(self) -> list[dict[str, Any]]:
+        """Every sandbox account with its equity — app-vs-bot reconciliation.
+
+        The bot silently uses the first account Webull returns (or the
+        WEBULL_ACCOUNT_ID pin); when the app shows a different account
+        with different fills, /accounts lets the owner match them by id.
+        """
+        res = self._sdk["trade"].account_v2.get_account_list()
+        body = _require_ok(res, "get_account_list")
+        accounts = body if isinstance(body, list) else (body or {}).get("data") or []
+        out: list[dict[str, Any]] = []
+        for acc in accounts:
+            if not isinstance(acc, dict):
+                continue
+            account_id = str(
+                acc.get("accountId") or acc.get("account_id") or acc.get("id") or ""
+            )
+            if not account_id:
+                continue
+            equity: Any = ""
+            try:
+                bres = self._sdk["trade"].account_v2.get_account_balance(account_id)
+                equity = parse_balance(_json_body(bres))
+            except Exception:  # noqa: BLE001 — one bad balance must not kill the list
+                equity = ""
+            out.append(
+                {
+                    "accountId": account_id,
+                    "type": str(acc.get("accountType") or acc.get("type") or ""),
+                    "equity": equity,
+                }
+            )
         return out
 
     def balance(self) -> float:

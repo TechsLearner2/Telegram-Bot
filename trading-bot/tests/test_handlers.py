@@ -906,3 +906,28 @@ async def test_status_shows_account_id_when_available():
     await handlers.cmd_status(update, _context(services))
     text = await _reply_text(update)
     assert "Account: acct-9f32c1" in text
+
+
+@pytest.mark.asyncio
+async def test_accounts_command_lists_and_marks_current():
+    services = _services()
+    services.client.list_accounts = lambda: [
+        {"accountId": "acct-1", "equity": 1_000_000.0},
+        {"accountId": "acct-2", "equity": 999_984.4},
+    ]
+    services.client.resolve_account = lambda: "acct-1"
+    update = _update()
+    await handlers.cmd_accounts(update, _context(services))
+    text = await _reply_text(update)
+    assert "acct-1" in text and "acct-2" in text
+    assert "bot uses" in text
+    assert "999,984.40" in text  # the app's equity must be visible
+    assert text.index("acct-1") < text.index("acct-2")
+
+
+@pytest.mark.asyncio
+async def test_accounts_command_owner_only():
+    update = _update()
+    update.effective_user.id = 999
+    await handlers.cmd_accounts(update, _context(_services()))
+    assert "not authorized" in (await _reply_text(update)).lower()

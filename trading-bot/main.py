@@ -100,6 +100,7 @@ def main() -> int:
         ("start", handlers.cmd_start),
         ("help", handlers.cmd_help),
         ("status", handlers.cmd_status),
+        ("accounts", handlers.cmd_accounts),
         ("positions", handlers.cmd_positions),
         ("log", handlers.cmd_log),
         ("chatlog", handlers.cmd_chatlog),
