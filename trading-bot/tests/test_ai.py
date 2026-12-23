@@ -629,3 +629,44 @@ async def test_ask_advisor_injects_history_section():
         services, "q", "state", transport=httpx.MockTransport(handler)
     )
     assert "RECENT CONVERSATION" not in seen["body"]["messages"][1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_ask_advisor_doubles_max_tokens_when_truncated():
+    """finish_reason=length → the retry gets 3200 tokens, not 1600."""
+    seen_max = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_max.append(json.loads(request.content)["max_tokens"])
+        if len(seen_max) == 1:
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+            )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "Recovered."}, "finish_reason": "stop"}]}
+        )
+
+    services = _services(ai_key="sk-test")
+    answer = await ai.ask_advisor(services, "q", "state", transport=httpx.MockTransport(handler))
+    assert answer == "Recovered."
+    assert seen_max == [1600, 3200]
+
+
+@pytest.mark.asyncio
+async def test_ask_advisor_keeps_max_tokens_when_empty_for_other_reasons():
+    seen_max = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_max.append(json.loads(request.content)["max_tokens"])
+        if len(seen_max) == 1:
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}
+            )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+        )
+
+    services = _services(ai_key="sk-test")
+    answer = await ai.ask_advisor(services, "q", "state", transport=httpx.MockTransport(handler))
+    assert answer == "ok"
+    assert seen_max == [1600, 1600]
