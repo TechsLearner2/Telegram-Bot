@@ -912,8 +912,10 @@ async def test_status_shows_account_id_when_available():
 async def test_accounts_command_lists_and_marks_current():
     services = _services()
     services.client.list_accounts = lambda: [
-        {"accountId": "acct-1", "equity": 1_000_000.0},
-        {"accountId": "acct-2", "equity": 999_984.4},
+        {"accountId": "acct-1", "equity": 1_000_000.0,
+         "equity_err": "", "positions": {}},
+        {"accountId": "acct-2", "equity": "",
+         "equity_err": "unexpected account", "positions": {"NVDA": 10.0}},
     ]
     services.client.resolve_account = lambda: "acct-1"
     update = _update()
@@ -921,7 +923,10 @@ async def test_accounts_command_lists_and_marks_current():
     text = await _reply_text(update)
     assert "acct-1" in text and "acct-2" in text
     assert "bot uses" in text
-    assert "999,984.40" in text  # the app's equity must be visible
+    assert "positions: NVDA x10" in text          # smoking gun
+    assert "equity unavailable" in text           # failure surfaced, not hidden
+    assert "likely your app's" in text           # auto-hint (only holder)
+    assert "WEBULL_ACCOUNT_ID=acct-2" in text    # ready-to-copy pin
     assert text.index("acct-1") < text.index("acct-2")
 
 

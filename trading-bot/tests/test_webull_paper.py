@@ -472,7 +472,7 @@ def test_resolve_account_ignores_blank_pin():
     assert client.resolve_account() == "acct-1"  # falls back to first listed
 
 
-def test_list_accounts_reports_ids_and_equity():
+def test_list_accounts_reports_ids_equity_positions_and_errors():
     client = WebullPaperClient(_settings(), sdk=_fake_sdk())
 
     class MultiAcc:
@@ -488,10 +488,28 @@ def test_list_accounts_reports_ids_and_equity():
             )
 
         def get_account_balance(self, account_id):
-            return FakeRes(200, {"totalAsset": "999984.4"})
+            if account_id == "acct-2":
+                raise RuntimeError("unexpected account")
+            return FakeRes(200, {"totalAsset": "1000000"})
+
+        def get_account_position(self, account_id):
+            if account_id == "acct-2":
+                # the app's account: holds the 10 NVDA
+                return FakeRes(200, [{"symbol": "NVDA", "position": "10"}])
+            return FakeRes(200, [])
 
     client._sdk["trade"].account_v2 = MultiAcc()
     out = client.list_accounts()
     assert [a["accountId"] for a in out] == ["acct-1", "acct-2"]
-    assert out[0]["equity"] == 999984.4
+    assert out[0]["equity"] == 1000000.0
+    assert out[0]["positions"] == {}
+    assert out[0]["equity_err"] == ""
     assert out[1]["type"] == "demo"
+    assert out[1]["equity"] == ""            # balance failed → recorded, not fatal
+    assert "unexpected account" in out[1]["equity_err"]
+    assert out[1]["positions"] == {"NVDA": 10.0}   # the smoking gun
+
+
+def test_positions_wrapper_still_reads_resolved_account():
+    client = WebullPaperClient(_settings(), sdk=_fake_sdk())
+    assert client.positions() == {"AAPL": 12.0}
