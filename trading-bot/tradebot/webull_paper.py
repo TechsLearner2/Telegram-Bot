@@ -155,6 +155,34 @@ def _json_body(res: Any) -> Any:
         return None
 
 
+def _body_ok(body: Any) -> bool:
+    """HTTP 200 is not acceptance — Webull wraps errors in code != 0.
+
+    A rejected LIMIT (e.g. price far from market) comes back as
+    HTTP 200 + {"code": <nonzero>, "message": ...}; trusting the status
+    alone made every rejected order look 'submitted' to the owner.
+    """
+    if isinstance(body, dict) and "code" in body:
+        try:
+            return int(body["code"]) == 0
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def rejection_reason(body: Any) -> str:
+    """Human-readable reason from a rejected preview/place body."""
+    if isinstance(body, dict):
+        return str(
+            body.get("message")
+            or body.get("msg")
+            or body.get("error")
+            or body.get("code")
+            or body
+        )[:150]
+    return str(body)[:150]
+
+
 def _require_ok(res: Any, what: str) -> Any:
     status = getattr(res, "status_code", None)
     if status != 200:
@@ -335,14 +363,14 @@ class WebullPaperClient:
         res = self._sdk["trade"].order_v3.preview_order(account_id, orders)
         status = getattr(res, "status_code", None)
         body = _json_body(res)
-        return status == 200, body
+        return status == 200 and _body_ok(body), body
 
     def place(self, orders: list[dict[str, Any]]) -> tuple[bool, Any]:
         account_id = self.resolve_account()
         res = self._sdk["trade"].order_v3.place_order(account_id, orders)
         status = getattr(res, "status_code", None)
         body = _json_body(res)
-        return status == 200, body
+        return status == 200 and _body_ok(body), body
 
     def cancel(self, client_order_id: str) -> tuple[bool, Any]:
         account_id = self.resolve_account()
