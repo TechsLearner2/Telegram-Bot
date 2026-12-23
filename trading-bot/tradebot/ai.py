@@ -449,6 +449,11 @@ async def ask_advisor(
             if answer:
                 return answer
             finish = choice.get("finish_reason") or "unknown"
+            if finish == "length" and payload.get("max_tokens", 1600) < 3200:
+                # Truncated, not refused: give the retry double the room.
+                # (A reasoning model can still burn it on hidden reasoning —
+                # the error below then names AI_MODEL as the real fix.)
+                payload["max_tokens"] = 3200
             logger.warning(
                 "/ai empty content from %s (attempt %d, finish_reason=%s): %s",
                 settings.ai_model,
