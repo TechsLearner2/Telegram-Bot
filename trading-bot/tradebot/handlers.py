@@ -315,6 +315,14 @@ async def cmd_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 f"👉 Exactly one account holds positions — likely your app's: `{hid}`",
                 f"   Pin it: `WEBULL_ACCOUNT_ID={hid}`",
             ]
+    elif not holders and len(accounts) > 1:
+        lines += [
+            "",
+            "🤔 None of these accounts holds ANY position — if the app still",
+            "shows NVDA, it is logged into a different Webull user than these",
+            "API keys (or the demo was reset since you last looked).",
+            "Compare the app's account id against the list above.",
+        ]
     if len(accounts) > 1:
         lines += [
             "",

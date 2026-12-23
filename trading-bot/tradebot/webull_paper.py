@@ -92,10 +92,21 @@ def parse_balance(body) -> float:
                     continue
         # Account variant without any net-liquidation key (seen live on one
         # of five sandbox accounts): cash + position market value = equity.
+        # That shape carries cash as account_currency_assets[0].buying_power
+        # (cash account: buying power == cash).
+        assets0 = (
+            assets[0]
+            if isinstance(assets, list) and assets and isinstance(assets[0], dict)
+            else None
+        )
         cash = _number(body.get("total_cash_balance"))
+        if cash is None and assets0 is not None:
+            cash = _number(assets0.get("buying_power"))
         if cash is not None:
-            market = _number(body.get("total_market_value")) or 0.0
-            return cash + market
+            market = _number(body.get("total_market_value"))
+            if market is None and assets0 is not None:
+                market = _number(assets0.get("market_value"))
+            return cash + (market or 0.0)
     raise PaperTradingError(f"cannot parse balance from {body!r}")
 
 

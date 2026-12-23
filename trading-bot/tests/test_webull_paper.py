@@ -586,3 +586,39 @@ def test_list_accounts_surfaces_position_errors():
     assert out[0]["positions"] == {}
     assert "position endpoint down" in out[0]["pos_err"]
     assert out[0]["equity"] == 1000000.0  # balance still reported
+
+
+def test_parse_balance_account_2_exact_live_shape():
+    """The exact payload /accounts surfaced for H1I68… — no net-liq key,
+    no total_cash_balance; cash lives in assets[0].buying_power."""
+    from tradebot.webull_paper import parse_balance
+
+    body = {
+        "total_asset_currency": "USD",
+        "total_market_value": "0.00",
+        "total_unrealized_profit_loss": "0.00",
+        "total_day_profit_loss": "0.00",
+        "account_currency_assets": [
+            {
+                "currency": "USD",
+                "market_value": "0.00",
+                "buying_power": "1000000.00",
+                "unrealized_profit_loss": "0.00",
+                "day_profit_loss": "0.00",
+            }
+        ],
+    }
+    assert parse_balance(body) == 1_000_000.0
+
+
+def test_parse_balance_buying_power_plus_market_value_with_positions():
+    from tradebot.webull_paper import parse_balance
+
+    body = {
+        "total_market_value": "1362.10",
+        "account_currency_assets": [
+            {"currency": "USD", "market_value": "1362.10",
+             "buying_power": "998622.30"}
+        ],
+    }
+    assert parse_balance(body) == 999984.40
