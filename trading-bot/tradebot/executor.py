@@ -18,7 +18,7 @@ from .config import Settings
 from .risk import check_entry, check_exit, resolve_caps
 from .store import Store
 from .strategy import BUY, SELL, generate_for, resolve_strategy
-from .webull_paper import WebullPaperClient, build_order
+from .webull_paper import WebullPaperClient, _body_ok, build_order, rejection_reason
 
 logger = logging.getLogger("tradebot.executor")
 
@@ -34,6 +34,12 @@ AUTORESEARCH_MOVE_PCT = 3.0
 # A BUY signal spans many cycles; if the position feed ever misses a fill,
 # this makes a repeat submission impossible (belt to parsing's braces).
 ENTRY_REBUY_COOLDOWN = 900.0
+
+# Frozen-feed guard: a bar older than this while the market is open means
+# the data feed stopped updating (sandbox froze at Dec-10 prices while the
+# app showed live ones) — signals computed on it are wrong, so every order
+# action for that symbol freezes too. Epoch-less fixtures skip the check.
+STALE_BAR_SECONDS = 3 * 3600
 
 
 def _bar_epoch(raw) -> float:
@@ -244,6 +250,26 @@ class TradingExecutor:
                 continue
             closes = [float(b["close"]) for b in bars]
 
+            # Frozen-feed guard: only real epochs (>= 1e9) are judged —
+            # production ISO stamps qualify, epoch-less fixtures skip.
+            last_epoch = _bar_epoch((bars[-1] or {}).get("time"))
+            if last_epoch >= 1e9 and time.time() - last_epoch > STALE_BAR_SECONDS:
+                age_h = (time.time() - last_epoch) / 3600.0
+                summary["actions"].append(f"stale {symbol}")
+                notice_key = f"stale_notice_{symbol}"
+                today = self._now().date().isoformat()
+                if self.store.get_state(notice_key) != today:
+                    self.store.set_state(notice_key, today)
+                    self.store.log_event(
+                        "stale_data",
+                        f"{symbol}: last bar {age_h:.0f}h old — orders frozen",
+                    )
+                    await self._notify(
+                        f"⚠️ STALE DATA: {symbol} last bar {age_h:.0f}h old — "
+                        "signals and orders frozen until the feed updates."
+                    )
+                continue
+
             # Event-driven auto-research: a watchlist/position move beyond
             # the threshold fires the hook main() wired to
             # ai.maybe_autoresearch (guarded there: toggle + cooldowns).
@@ -392,6 +418,14 @@ class TradingExecutor:
         if not preview_ok:
             self.store.log_order(client_order_id, symbol, side, qty, price, "preview_rejected", str(preview_body)[:300])
             self.store.log_event("preview_rejected", f"{side} {symbol} x{qty}: {str(preview_body)[:200]}")
+            if isinstance(preview_body, dict) and not _body_ok(preview_body):
+                # HTTP 200 with code!=0: the API deliberately rejected it —
+                # tell the owner (throttled). Transient failures stay log-only.
+                await self._notice_rejection(
+                    symbol,
+                    f"❌ PAPER TRADE REJECTED: {side} {symbol} x{qty} — "
+                    f"preview: {rejection_reason(preview_body)}",
+                )
             return f"preview_rejected {symbol}"
 
         try:
@@ -408,7 +442,24 @@ class TradingExecutor:
             await self._notify(
                 f"🔔 PAPER TRADE: {side} {symbol} x{qty} @ {price:,.2f} — submitted"
             )
+        elif isinstance(place_body, dict) and not _body_ok(place_body):
+            # HTTP 200 with code!=0 = deliberate rejection → owner DM
+            # (throttled). HTTP-level failures stay log-only, no spam.
+            await self._notice_rejection(
+                symbol,
+                f"❌ PAPER TRADE REJECTED: {side} {symbol} x{qty} — "
+                f"{rejection_reason(place_body)}",
+            )
         return f"{status} {symbol}"
+
+    async def _notice_rejection(self, symbol: str, text: str) -> None:
+        """Throttled owner DM for rejections (max 1 per symbol / 30 min)."""
+        now = time.time()
+        last = float(self.store.get_state(f"rej_notice_{symbol}") or 0.0)
+        if now - last < 1800:
+            return
+        self.store.set_state(f"rej_notice_{symbol}", str(now))
+        await self._notify(text)
 
     async def _notify(self, text: str) -> None:
         """Owner DM ping (trade executed). A failed DM must never break trading."""

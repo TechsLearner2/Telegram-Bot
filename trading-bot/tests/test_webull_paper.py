@@ -407,3 +407,46 @@ def test_open_orders_parses_wrapped_payload():
     }
     orders = client.open_orders()
     assert orders == [{"tickerSymbol": "NVDA", "orderId": "o1"}]
+
+
+# ── HTTP 200 ≠ accepted (code!=0 rejection) ─────────────────────────
+
+
+def test_body_ok_reads_webull_error_codes():
+    from tradebot.webull_paper import _body_ok
+
+    assert _body_ok(None) is True                  # non-dict bodies: status rules
+    assert _body_ok({"orderId": "x"}) is True      # no code key → success shape
+    assert _body_ok({"code": 0}) is True
+    assert _body_ok({"code": "0", "data": {}}) is True
+    assert _body_ok({"code": 711003}) is False     # wrapped rejection
+    assert _body_ok({"code": "bad"}) is False
+
+
+def test_rejection_reason_prefers_message():
+    from tradebot.webull_paper import rejection_reason
+
+    body = {"code": 711003, "message": "limit price out of range"}
+    assert rejection_reason(body) == "limit price out of range"
+    assert rejection_reason({"code": 42}) == "42"
+    assert "something" in rejection_reason("something broke")
+
+
+def test_place_with_error_code_is_rejected_despite_http_200():
+    """Regression: rejected LIMITs came back HTTP 200 + code!=0 and were
+    reported to the owner as 'submitted' every cycle."""
+    from tradebot.webull_paper import rejection_reason
+
+    client = WebullPaperClient(_settings(), sdk=_fake_sdk())
+    client._sdk["trade"].order_v3.preview_order = lambda *a, **k: FakeRes(
+        200, {"code": 0}
+    )
+    client._sdk["trade"].order_v3.place_order = lambda *a, **k: FakeRes(
+        200, {"code": 711003, "message": "limit price far from market"}
+    )
+    orders = [{"symbol": "NVDA"}]
+    ok, body = client.preview(orders)
+    assert ok is True
+    ok, body = client.place(orders)
+    assert ok is False
+    assert rejection_reason(body) == "limit price far from market"

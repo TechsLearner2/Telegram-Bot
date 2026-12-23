@@ -896,3 +896,13 @@ async def test_chatlog_bad_arg_falls_back_to_default():
     await handlers.cmd_chatlog(update, _context(services, ["abc"]))
     text = await _reply_text(update)
     assert "hello" in text
+
+
+@pytest.mark.asyncio
+async def test_status_shows_account_id_when_available():
+    services = _services()
+    services.client.resolve_account = lambda: "acct-9f32c1"
+    update = _update()
+    await handlers.cmd_status(update, _context(services))
+    text = await _reply_text(update)
+    assert "Account: acct-9f32c1" in text

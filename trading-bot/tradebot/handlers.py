@@ -224,10 +224,19 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     except Exception as exc:  # noqa: BLE001
         pos_line = f"unavailable ({exc})"
 
+    acct_line = ""
+    resolve = getattr(services.client, "resolve_account", None)
+    if callable(resolve):
+        try:
+            acct_line = f"Account: {resolve()}\n"
+        except Exception:  # noqa: BLE001 — diagnostic only
+            acct_line = ""
+
     killed = store.killed
     text = (
         "📈 *Paper trading status*\n"
         f"Mode: SANDBOX ({settings.region} · {settings.sandbox_host})\n"
+        f"{acct_line}"
         f"Market: {'OPEN' if is_market_hours() else 'closed'}\n"
         f"Kill switch: {'ACTIVE 🔴 (send /resume to arm)' if killed else 'off 🟢'}\n"
         f"Strategy: {strategy_label(resolve_strategy(store, settings), settings)} "

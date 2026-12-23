@@ -624,3 +624,80 @@ async def test_pending_symbols_recognise_ticker_symbol_alias():
     kinds = [k for _t, k, _d in store.recent_events(50)]
     assert "risk_block" in kinds
     assert any("pending" in a for a in summary["actions"])
+
+
+# ── frozen-feed guard + rejection notices ────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_stale_feed_blocks_orders_and_notifies_once_per_day():
+    """The live incident: sandbox bars froze at Dec-10 prices while the
+    app showed live ones — the bot kept submitting LIMITs at 127.02."""
+    store = Store(":memory:")
+    client = FakeClient(closes=BUY_SERIES)
+    stale_iso = "2026-12-10T14:30:00.000+0000"  # far older than 3h
+    client.bars = lambda s, t, n: [
+        {"time": stale_iso, "open": c, "high": c, "low": c, "close": c, "volume": 1}
+        for c in client.closes
+    ]
+    executor = _executor(_settings(), client, store)
+    pings = []
+
+    async def notifier(text: str) -> None:
+        pings.append(text)
+
+    executor.notifier = notifier
+
+    summary = await executor.cycle()
+    assert client.placed == [], "stale feed must never place orders"
+    assert any("stale" in a for a in summary["actions"])
+    assert any("STALE DATA" in p for p in pings)
+
+    await executor.cycle()
+    assert client.placed == []
+    assert sum("STALE DATA" in p for p in pings) == 1, "one notice per day"
+
+
+@pytest.mark.asyncio
+async def test_fresh_epoch_feed_trades_normally():
+    import time as _t
+
+    store = Store(":memory:")
+    client = FakeClient(closes=BUY_SERIES)
+    fresh_epoch = _t.time() - 600  # 10 minutes old → fresh
+    client.bars = lambda s, t, n: [
+        {"time": fresh_epoch, "open": c, "high": c, "low": c, "close": c, "volume": 1}
+        for c in client.closes
+    ]
+    executor = _executor(_settings(), client, store)
+    await executor.cycle()
+    assert len(client.placed) == 1, "fresh data must trade normally"
+
+
+@pytest.mark.asyncio
+async def test_rejected_place_notifies_owner_with_reason():
+    store = Store(":memory:")
+    client = FakeClient(closes=BUY_SERIES)
+    client.place = lambda orders: (
+        False,
+        {"code": 711003, "message": "limit price far from market"},
+    )
+    executor = _executor(_settings(), client, store)
+    pings = []
+
+    async def notifier(text: str) -> None:
+        pings.append(text)
+
+    executor.notifier = notifier
+    await executor.cycle()
+
+    rej = [p for p in pings if "REJECTED" in p]
+    assert len(rej) == 1
+    assert "BUY AAPL" in rej[0]
+    assert "limit price far from market" in rej[0]
+    # never claims submitted
+    assert not any("submitted" in p for p in pings)
+
+    # second cycle retries but the notice is throttled (30 min window)
+    await executor.cycle()
+    assert sum("REJECTED" in p for p in pings) == 1
