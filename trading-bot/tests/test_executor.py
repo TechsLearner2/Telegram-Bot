@@ -569,3 +569,58 @@ async def test_cycle_survives_iso_bar_times():
     assert "cycle_error" not in kinds
     assert "move_pct_error" not in kinds
     assert not fired  # flat closes → 0% move → hook stays quiet
+
+
+# ── re-buy guard: 'submitted' DM must never repeat per cycle ────────
+
+
+@pytest.mark.asyncio
+async def test_buy_not_resubmitted_when_position_feed_stays_empty():
+    """The production bug: positions() returned {} (payload shape), so
+    'symbol not in positions' stayed true and every cycle re-submitted
+    the BUY — one 'PAPER TRADE … submitted' DM per minute."""
+    store = Store(":memory:")
+    client = FakeClient(closes=BUY_SERIES)
+    client.positions = lambda: {}  # feed misses the fill forever
+    executor = _executor(_settings(), client, store)
+
+    await executor.cycle()
+    assert len(client.placed) == 1, "first BUY submits"
+
+    for _ in range(3):
+        summary = await executor.cycle()
+    assert len(client.placed) == 1, "cooldown must block re-submission"
+    assert any("cooldown" in a for a in summary["actions"])
+    orders = [k for _t, k, _d in store.recent_events(50)]
+    assert orders.count("order_submitted") == 1
+
+
+@pytest.mark.asyncio
+async def test_cooldown_expires_and_allows_rebuy():
+    import time as _t
+
+    from tradebot.executor import ENTRY_REBUY_COOLDOWN
+
+    store = Store(":memory:")
+    client = FakeClient(closes=BUY_SERIES)
+    client.positions = lambda: {}
+    executor = _executor(_settings(), client, store)
+    await executor.cycle()
+    assert len(client.placed) == 1
+
+    store.set_state("last_buy_AAPL", str(_t.time() - ENTRY_REBUY_COOLDOWN - 5))
+    await executor.cycle()
+    assert len(client.placed) == 2, "expired cooldown allows a fresh entry"
+
+
+@pytest.mark.asyncio
+async def test_pending_symbols_recognise_ticker_symbol_alias():
+    store = Store(":memory:")
+    client = FakeClient(closes=BUY_SERIES)
+    client.open_orders = lambda: [{"tickerSymbol": "AAPL", "orderId": "o1"}]
+    executor = _executor(_settings(), client, store)
+    summary = await executor.cycle()
+    assert client.placed == [], "pending order must block the entry"
+    kinds = [k for _t, k, _d in store.recent_events(50)]
+    assert "risk_block" in kinds
+    assert any("pending" in a for a in summary["actions"])
