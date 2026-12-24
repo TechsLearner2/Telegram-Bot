@@ -41,6 +41,8 @@ HELP_TEXT = (
     "/stats — trading journal: win rate, expectancy, P&L\n"
     "/readiness — paper→live gate: 7 PASS/FAIL thresholds (owner)\n"
     "/addsym TSLA [AMD …] · /delsym TSLA — trade ANY stock (owner)\n"
+    "/buy <TICKER> <QTY> — market-buy ANY stock right now (owner)\n"
+    "/sell <TICKER> [QTY] — market-sell now, all if QTY omitted (owner)\n"
     "/kill — halt trading + cancel open orders (owner)\n"
     "/resume — clear the kill switch (owner)\n"
     "/help — this message\n"
@@ -333,6 +335,134 @@ async def cmd_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if len(text) > 3900:
         text = text[:3900]
     await message.reply_text(text, parse_mode="Markdown")
+
+
+async def _last_price(services: SimpleNamespace, symbol: str) -> float:
+    """Latest close for the journal — MARKET orders carry no price."""
+    try:
+        bars = await asyncio.get_running_loop().run_in_executor(
+            None,
+            lambda: services.client.bars(symbol, services.settings.timespan, 2),
+        )
+        closes = [float(b["close"]) for b in bars if b.get("close") is not None]
+        return closes[-1] if closes else 0.0
+    except Exception:  # noqa: BLE001 — reference price never blocks a trade
+        return 0.0
+
+
+def _ensure_managed(services: SimpleNamespace, symbol: str) -> str:
+    """A manually bought ticker joins the universe so stop-loss manages it."""
+    active = list(services.store.get_symbols(services.settings.symbols))
+    if symbol in active:
+        return ""
+    if len(active) >= services.settings.max_universe:
+        return (
+            f"\n⚠️ Universe cap ({services.settings.max_universe}) — {symbol} NOT "
+            "auto-managed: no stop-loss until you /delsym something."
+        )
+    active.append(symbol)
+    services.store.set_symbols(active)
+    services.store.log_event("symbol_added", f"{symbol} (manual /buy)")
+    return f"\n🤖 {symbol} added to auto-trading — stop-loss now manages it."
+
+
+def _manual_result_text(side: str, symbol: str, qty: int, result: str) -> str:
+    verb = "MARKET BUY" if side == "BUY" else "MARKET SELL"
+    if result.startswith("submitted"):
+        return f"✅ {verb} {symbol} x{qty} — submitted"
+    if result.startswith(("preview_rejected", "place_rejected")):
+        reason = result.split(":", 1)[1].strip() if ":" in result else "see /log"
+        return f"❌ {verb} {symbol} x{qty} rejected — {reason}"
+    if result.startswith(("preview_error", "place_error")):
+        return f"⚠️ {verb} {symbol} x{qty} failed (network) — nothing placed, see /log"
+    return f"ℹ️ {verb} {symbol} x{qty} — {result}"
+
+
+async def cmd_buy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: market-buy any ticker right now, outside the strategy."""
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+    message = update.effective_message
+    args = [a.strip().upper() for a in context.args if a and a.strip()]
+    if len(args) != 2 or not _SYM_RE.match(args[0]):
+        return await message.reply_text(
+            "Usage: /buy <TICKER> <QTY> — e.g. /buy NVDA 10 (market order, any stock)"
+        )
+    symbol, qty_raw = args
+    try:
+        qty = int(qty_raw)
+    except ValueError:
+        qty = 0
+    if qty < 1:
+        return await message.reply_text(
+            "❌ QTY must be a whole number ≥ 1 — e.g. /buy NVDA 10"
+        )
+    if services.store.killed:
+        return await message.reply_text("🛑 Kill switch is ON — /resume before buying.")
+    price = await _last_price(services, symbol)
+    result = await services.executor.submit_market(symbol, "BUY", qty, price)
+    text = _manual_result_text("BUY", symbol, qty, result)
+    if result.startswith("submitted"):
+        note = _ensure_managed(services, symbol)
+        if note:
+            text += note
+        if not is_market_hours():
+            text += "\n⚠️ US market closed — order may queue until the open."
+    await message.reply_text(text)
+
+
+async def cmd_sell(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner: market-sell now (default: the whole position). Allowed even
+    when the kill switch is on — flattening is protective, not exposure."""
+    services = _services(context)
+    if not _authorized(update, services):
+        return await _deny(update)
+    message = update.effective_message
+    args = [a.strip().upper() for a in context.args if a and a.strip()]
+    if not args or not _SYM_RE.match(args[0]):
+        return await message.reply_text(
+            "Usage: /sell <TICKER> [QTY] — e.g. /sell NVDA (whole position) "
+            "or /sell NVDA 5"
+        )
+    symbol = args[0]
+    try:
+        positions = await asyncio.get_running_loop().run_in_executor(
+            None, services.client.positions
+        )
+    except Exception as exc:  # noqa: BLE001
+        return await message.reply_text(f"⚠️ Could not read positions: {exc}")
+    held = float(positions.get(symbol) or 0.0)
+    if held < 1:
+        return await message.reply_text(
+            f"❌ No {symbol} position to sell (held: {held:g})."
+        )
+    clamped = False
+    if len(args) == 1:
+        qty = int(held)
+    else:
+        try:
+            qty = int(args[1])
+        except ValueError:
+            qty = 0
+        if qty < 1:
+            return await message.reply_text(
+                "❌ QTY must be a whole number ≥ 1 — e.g. /sell NVDA 5"
+            )
+        if qty > held:
+            qty, clamped = int(held), True  # no shorting via typo
+    if qty < 1:
+        return await message.reply_text(
+            f"❌ {symbol} position ({held:g}) is below one whole share."
+        )
+    price = await _last_price(services, symbol)
+    result = await services.executor.submit_market(symbol, "SELL", qty, price)
+    text = _manual_result_text("SELL", symbol, qty, result)
+    if clamped:
+        text += f"\n(clamped to held {int(held)} — no shorting)"
+    if result.startswith("submitted") and not is_market_hours():
+        text += "\n⚠️ US market closed — order may queue until the open."
+    await message.reply_text(text)
 
 
 async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

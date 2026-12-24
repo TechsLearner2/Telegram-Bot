@@ -404,9 +404,11 @@ class TradingExecutor:
         self._last_error_ping = now
         await self._notify(f"⚠️ Strategy error (loop still running): {message[:200]}")
 
-    async def _submit(self, symbol: str, side: str, qty: int, price: float) -> str:
+    async def _submit(
+        self, symbol: str, side: str, qty: int, price: float, order_type: str = "LIMIT"
+    ) -> str:
         """Preview first, place only on a clean preview — every step logged."""
-        orders = build_order(symbol, side, qty, price)
+        orders = build_order(symbol, side, qty, price, order_type=order_type)
         client_order_id = orders[0]["client_order_id"]
         loop = asyncio.get_running_loop()
 
@@ -421,11 +423,14 @@ class TradingExecutor:
             if isinstance(preview_body, dict) and not _body_ok(preview_body):
                 # HTTP 200 with code!=0: the API deliberately rejected it —
                 # tell the owner (throttled). Transient failures stay log-only.
+                reason = rejection_reason(preview_body)
                 await self._notice_rejection(
                     symbol,
                     f"❌ PAPER TRADE REJECTED: {side} {symbol} x{qty} — "
-                    f"preview: {rejection_reason(preview_body)}",
+                    f"preview: {reason}",
                 )
+                # reason rides along so /buy /sell can show it inline
+                return f"preview_rejected {symbol}: {reason}"
             return f"preview_rejected {symbol}"
 
         try:
@@ -439,18 +444,34 @@ class TradingExecutor:
         self.store.log_event("order_submitted" if place_ok else "place_rejected",
                              f"{side} {symbol} x{qty} @ {price:.2f} ({client_order_id[:8]})")
         if place_ok:
-            await self._notify(
-                f"🔔 PAPER TRADE: {side} {symbol} x{qty} @ {price:,.2f} — submitted"
-            )
+            if order_type == "MARKET":
+                # no price claim — a market order fills where it fills
+                await self._notify(
+                    f"🔔 PAPER TRADE: {side} {symbol} x{qty} — MARKET order submitted"
+                )
+            else:
+                await self._notify(
+                    f"🔔 PAPER TRADE: {side} {symbol} x{qty} @ {price:,.2f} — submitted"
+                )
         elif isinstance(place_body, dict) and not _body_ok(place_body):
             # HTTP 200 with code!=0 = deliberate rejection → owner DM
             # (throttled). HTTP-level failures stay log-only, no spam.
+            reason = rejection_reason(place_body)
             await self._notice_rejection(
                 symbol,
-                f"❌ PAPER TRADE REJECTED: {side} {symbol} x{qty} — "
-                f"{rejection_reason(place_body)}",
+                f"❌ PAPER TRADE REJECTED: {side} {symbol} x{qty} — {reason}",
             )
+            return f"place_rejected {symbol}: {reason}"
         return f"{status} {symbol}"
+
+    async def submit_market(self, symbol: str, side: str, qty: int, price: float) -> str:
+        """Manual owner order (/buy /sell): MARKET, and the strategy stands
+        down for this symbol for the rebuy-cooldown window — the owner's
+        command is final and must not be undone on the next cycle."""
+        result = await self._submit(symbol, side, qty, price, order_type="MARKET")
+        if result.startswith("submitted"):
+            self.store.set_state(f"last_buy_{symbol}", str(time.time()))
+        return result
 
     async def _notice_rejection(self, symbol: str, text: str) -> None:
         """Throttled owner DM for rejections (max 1 per symbol / 30 min)."""
