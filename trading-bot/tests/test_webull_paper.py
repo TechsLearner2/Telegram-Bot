@@ -622,3 +622,23 @@ def test_parse_balance_buying_power_plus_market_value_with_positions():
         ],
     }
     assert parse_balance(body) == 999984.40
+
+
+# ── manual MARKET orders (/buy /sell) ────────────────────────────────
+
+
+def test_build_order_market_carries_no_price():
+    order = build_order("nvda", "BUY", 10, 0.0, order_type="MARKET")[0]
+    assert order["order_type"] == "MARKET"
+    assert "limit_price" not in order, "a market order must never inherit a price"
+    assert order["symbol"] == "NVDA"
+    assert order["quantity"] == "10"
+    assert order["side"] == "BUY"
+
+
+def test_build_order_market_skips_price_validation_limit_enforces():
+    build_order("NVDA", "SELL", 1, 0.0, order_type="MARKET")  # no raise
+    with pytest.raises(ValueError):
+        build_order("NVDA", "SELL", 1, 0.0)  # LIMIT still requires > 0
+    with pytest.raises(ValueError):
+        build_order("NVDA", "SELL", 1, 10.0, order_type="TRAIL_STOP")

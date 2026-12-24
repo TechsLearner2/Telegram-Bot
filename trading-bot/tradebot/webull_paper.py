@@ -116,12 +116,35 @@ def build_order(
     quantity: int,
     limit_price: float,
     client_order_id: str | None = None,
+    order_type: str = "LIMIT",
 ) -> list[dict[str, Any]]:
-    """One simple equity order in the shape the V3 place/preview API expects."""
+    """One simple equity order in the shape the V3 place/preview API expects.
+
+    LIMIT (strategy entries, stop-losses) carries a price. MARKET (manual
+    owner /buy /sell) carries NO price at all — a market order must never
+    inherit a stale limit price from a frozen feed.
+    """
     if side not in ("BUY", "SELL"):
         raise ValueError(f"unsupported side {side!r}")
     if quantity < 1:
         raise ValueError("quantity must be >= 1")
+    if order_type == "MARKET":
+        return [
+            {
+                "client_order_id": client_order_id or uuid.uuid4().hex,
+                "symbol": symbol.upper(),
+                "instrument_type": ORDER_INSTRUMENT_TYPE,
+                "market": ORDER_MARKET,
+                "order_type": "MARKET",
+                "quantity": str(int(quantity)),
+                "support_trading_session": ORDER_SESSION,
+                "side": side,
+                "time_in_force": ORDER_TIF,
+                "entrust_type": ORDER_ENTRUST_TYPE,
+            }
+        ]
+    if order_type != "LIMIT":
+        raise ValueError(f"unsupported order_type {order_type!r}")
     if limit_price <= 0:
         raise ValueError("limit_price must be > 0")
     return [

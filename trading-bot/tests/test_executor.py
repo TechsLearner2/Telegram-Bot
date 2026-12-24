@@ -701,3 +701,72 @@ async def test_rejected_place_notifies_owner_with_reason():
     # second cycle retries but the notice is throttled (30 min window)
     await executor.cycle()
     assert sum("REJECTED" in p for p in pings) == 1
+
+
+# ── manual MARKET path ───────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_submit_market_sends_market_order_and_no_price_claim():
+    store = Store(":memory:")
+    client = FakeClient()
+    ex = _executor(_settings(), client, store)
+    pings = []
+
+    async def notifier(text: str) -> None:
+        pings.append(text)
+
+    ex.notifier = notifier
+    result = await ex._submit("NVDA", "BUY", 10, 136.2, order_type="MARKET")
+    assert result.startswith("submitted")
+    # the wire order was a real MARKET with no limit_price
+    assert client.previewed[0][0]["order_type"] == "MARKET"
+    assert "limit_price" not in client.previewed[0][0]
+    assert client.placed[0][0]["order_type"] == "MARKET"
+    # the DM must not claim a fill price a market order never promised
+    assert "MARKET order submitted" in pings[0]
+    assert "@" not in pings[0]
+
+
+@pytest.mark.asyncio
+async def test_submit_market_stamps_strategy_hands_off():
+    store = Store(":memory:")
+    client = FakeClient()
+    ex = _executor(_settings(), client, store)
+
+    async def notifier(text: str) -> None:
+        pass
+
+    ex.notifier = notifier
+    result = await ex.submit_market("NVDA", "BUY", 10, 136.0)
+    assert result.startswith("submitted")
+    assert float(store.get_state("last_buy_NVDA") or 0.0) > 0, \
+        "owner command → strategy stands down for the cooldown window"
+
+    # a FAILED manual order must not stamp anything
+    store2 = Store(":memory:")
+    ex2 = _executor(_settings(), FakeClient(place_status=500), store2)
+    ex2.notifier = notifier
+    r2 = await ex2.submit_market("TSLA", "SELL", 5, 136.0)
+    assert not r2.startswith("submitted")
+    assert not store2.get_state("last_buy_TSLA")
+
+
+@pytest.mark.asyncio
+async def test_rejection_result_carries_reason_for_manual_reply():
+    store = Store(":memory:")
+    client = FakeClient()
+
+    def reject_preview(orders):
+        return False, {"code": 711003, "message": "market closed for this symbol"}
+
+    client.preview = reject_preview
+    ex = _executor(_settings(), client, store)
+
+    async def notifier(text: str) -> None:
+        pass
+
+    ex.notifier = notifier
+    result = await ex.submit_market("NVDA", "BUY", 10, 136.0)
+    assert result.startswith("preview_rejected NVDA:")
+    assert "market closed for this symbol" in result

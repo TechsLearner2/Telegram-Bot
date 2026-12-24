@@ -102,6 +102,8 @@ def main() -> int:
         ("status", handlers.cmd_status),
         ("accounts", handlers.cmd_accounts),
         ("positions", handlers.cmd_positions),
+        ("buy", handlers.cmd_buy),
+        ("sell", handlers.cmd_sell),
         ("log", handlers.cmd_log),
         ("chatlog", handlers.cmd_chatlog),
         ("learn", handlers.cmd_learn),

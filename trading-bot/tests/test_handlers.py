@@ -958,3 +958,119 @@ async def test_accounts_hint_when_no_account_holds_positions():
     assert "None of these accounts holds ANY position" in text
     assert "different Webull user" in text
     assert "likely your app's" not in text
+
+
+# ── /buy /sell manual market orders ──────────────────────────────────
+
+
+def _trade_services():
+    services = _services()
+    calls = []
+
+    async def fake_submit(symbol, side, qty, price):
+        calls.append({"symbol": symbol, "side": side, "qty": qty, "price": price})
+        return f"submitted {symbol}"
+
+    services.executor = SimpleNamespace(submit_market=fake_submit, calls=calls)
+    return services
+
+
+@pytest.mark.asyncio
+async def test_buy_market_autoadds_symbol_and_submits():
+    services = _trade_services()
+    update = _update()
+    await handlers.cmd_buy(update, _context(services, args=["tsla", "5"]))
+    text = await _reply_text(update)
+    assert "✅ MARKET BUY TSLA x5" in text
+    call = services.executor.calls[0]
+    assert call["side"] == "BUY" and call["qty"] == 5
+    assert call["price"] > 0, "journal reference price from bars"
+    assert "TSLA" in services.store.get_symbols(services.settings.symbols)
+    assert "stop-loss now manages it" in text
+
+
+@pytest.mark.asyncio
+async def test_buy_usage_and_qty_validation():
+    services = _trade_services()
+    update = _update()
+    await handlers.cmd_buy(update, _context(services, args=[]))
+    assert "Usage: /buy" in await _reply_text(update)
+
+    update = _update()
+    await handlers.cmd_buy(update, _context(services, args=["NVDA", "lots"]))
+    assert "whole number" in await _reply_text(update)
+    assert services.executor.calls == []
+
+
+@pytest.mark.asyncio
+async def test_buy_blocked_when_kill_switch_on():
+    services = _trade_services()
+    services.store.set_kill(True)
+    update = _update()
+    await handlers.cmd_buy(update, _context(services, args=["NVDA", "10"]))
+    assert "Kill switch" in await _reply_text(update)
+    assert services.executor.calls == []
+
+
+@pytest.mark.asyncio
+async def test_buy_rejection_shows_reason_inline():
+    services = _services()
+
+    async def reject(symbol, side, qty, price):
+        return f"preview_rejected {symbol}: limit price far from market"
+
+    services.executor = SimpleNamespace(submit_market=reject, calls=[])
+    update = _update()
+    await handlers.cmd_buy(update, _context(services, args=["NVDA", "10"]))
+    text = await _reply_text(update)
+    assert "rejected" in text
+    assert "limit price far from market" in text
+
+
+@pytest.mark.asyncio
+async def test_sell_defaults_to_whole_position():
+    services = _trade_services()
+    update = _update()
+    await handlers.cmd_sell(update, _context(services, args=["AAPL"]))
+    text = await _reply_text(update)
+    assert "✅ MARKET SELL AAPL x3" in text  # Client fake holds AAPL: 3.0
+    assert services.executor.calls[0]["side"] == "SELL"
+    assert services.executor.calls[0]["qty"] == 3
+
+
+@pytest.mark.asyncio
+async def test_sell_clamps_to_held_and_rejects_unknown_position():
+    services = _trade_services()
+    update = _update()
+    await handlers.cmd_sell(update, _context(services, args=["AAPL", "99"]))
+    text = await _reply_text(update)
+    assert services.executor.calls[0]["qty"] == 3  # no shorting via typo
+    assert "clamped" in text
+
+    update = _update()
+    await handlers.cmd_sell(update, _context(services, args=["TSLA"]))
+    assert "No TSLA position" in await _reply_text(update)
+    assert len(services.executor.calls) == 1  # only the AAPL attempt
+
+
+@pytest.mark.asyncio
+async def test_sell_allowed_while_killed_but_buy_is_not():
+    services = _trade_services()
+    services.store.set_kill(True)
+    update = _update()
+    await handlers.cmd_sell(update, _context(services, args=["AAPL"]))
+    assert "✅ MARKET SELL" in await _reply_text(update)
+    assert services.executor.calls[0]["side"] == "SELL"
+
+
+@pytest.mark.asyncio
+async def test_buy_and_sell_are_owner_only():
+    services = _trade_services()
+    update = _update(uid=999)
+    await handlers.cmd_buy(update, _context(services, args=["NVDA", "10"]))
+    assert "not authorized" in (await _reply_text(update)).lower()
+
+    update = _update(uid=999)
+    await handlers.cmd_sell(update, _context(services, args=["AAPL"]))
+    assert "not authorized" in (await _reply_text(update)).lower()
+    assert services.executor.calls == []
