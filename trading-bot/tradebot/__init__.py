@@ -1,1 +1,1 @@
-"""Paper-trading Telegram bot — sandbox only, by construction."""
+"""Paper-trading Telegram bot — simulated accounts only, by construction."""

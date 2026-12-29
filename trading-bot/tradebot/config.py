@@ -1,14 +1,15 @@
 """Configuration for the paper-trading bot.
 
-Every value comes from the environment. Production trading is impossible by
-construction: the environment must be explicitly set to the sandbox and the
-API host is looked up from a hard-coded sandbox-only map — no env var can
-point this bot at a production Webull endpoint.
+Moomoo is the default for new environment-based configurations.  It uses the
+official OAuth host and only the simulated-trading namespace; live trading is
+not enabled.  Legacy Webull sandbox settings remain an explicit compatibility
+path, with its production hosts absent from the fixed sandbox map.
 """
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import urlparse as _urlparse
 
 # Sandbox / UAT hosts only. Production hosts are deliberately absent:
 # selecting a region outside this map refuses to start.
@@ -71,6 +72,17 @@ class Settings:
     region: str = "my"
     environment: str = "sandbox"
     sandbox_host: str = ""
+    # Moomoo is the default for new configurations; legacy callers can select
+    # provider="webull" explicitly (the environment loader auto-detects old env).
+    trade_provider: str = "moomoo"
+    moomoo_access_token: str = ""
+    moomoo_refresh_token: str = ""
+    moomoo_client_id: str = ""
+    moomoo_client_secret: str = ""
+    moomoo_account_id: str = ""
+    moomoo_base_url: str = "https://webapi.moomoo.com"
+    moomoo_market_prefix: str = "US"
+    moomoo_market_id: int = 100
     symbols: tuple[str, ...] = ("AAPL", "MSFT", "NVDA")
     fast: int = 20
     slow: int = 50
@@ -132,29 +144,79 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
     if owner_id <= 0:
         raise ValueError("TRADE_OWNER_ID must be your numeric Telegram user ID")
 
+    provider_setting = _env(env, "TRADE_PROVIDER").lower()
+    if provider_setting:
+        trade_provider = provider_setting
+    elif "WEBULL_APP_KEY" in env or "WEBULL_APP_SECRET" in env:
+        # Backward-compatible migration: old Webull deployments keep working
+        # until the owner explicitly selects Moomoo.  New installations with
+        # no Webull variables default to Moomoo.
+        trade_provider = "webull"
+    else:
+        trade_provider = "moomoo"
+    if trade_provider not in {"moomoo", "webull"}:
+        raise ValueError("TRADE_PROVIDER must be 'moomoo' or 'webull'")
+
+    # Moomoo is deliberately US-only for this rebuild. Its quote prefix and
+    # simulated account market_id are independent values: quote US.AAPL while
+    # passing the account's own market_id (normally 100) to sim-trade APIs.
+    moomoo_access_token = _env(env, "MOOMOO_ACCESS_TOKEN")
+    moomoo_refresh_token = _env(env, "MOOMOO_REFRESH_TOKEN")
+    moomoo_client_id = _env(env, "MOOMOO_CLIENT_ID")
+    moomoo_client_secret = _env(env, "MOOMOO_CLIENT_SECRET")
+    moomoo_base_url = _env(env, "MOOMOO_BASE_URL", "https://webapi.moomoo.com").rstrip("/")
+    moomoo_market_prefix = _env(env, "MOOMOO_MARKET_PREFIX", "US").upper()
+    moomoo_market_id = _env_int(env, "MOOMOO_MARKET_ID", 100)
+    if trade_provider == "moomoo":
+        if not moomoo_access_token and not moomoo_refresh_token:
+            raise ValueError(
+                "MOOMOO_ACCESS_TOKEN or MOOMOO_REFRESH_TOKEN is required; "
+                "authorize an OAuth client with quote:read, trade:read, "
+                "and trade:write scopes"
+            )
+        if moomoo_refresh_token and not moomoo_client_id:
+            raise ValueError("MOOMOO_CLIENT_ID is required when MOOMOO_REFRESH_TOKEN is set")
+        parsed = _urlparse(moomoo_base_url)
+        if parsed.scheme != "https" or parsed.hostname != "webapi.moomoo.com":
+            raise ValueError("MOOMOO_BASE_URL must be the official https://webapi.moomoo.com host")
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            raise ValueError("MOOMOO_BASE_URL must not include a path, query, or fragment")
+        if moomoo_market_prefix != "US" or moomoo_market_id != 100:
+            raise ValueError(
+                "This rebuild supports Moomoo US stocks/ETFs only "
+                "(MOOMOO_MARKET_PREFIX=US, MOOMOO_MARKET_ID=100); "
+                "Malaysia paper trading is not verified through this API"
+            )
+
     app_key = _env(env, "WEBULL_APP_KEY")
     app_secret = _env(env, "WEBULL_APP_SECRET")
-    if not app_key or not app_secret:
+    if trade_provider == "webull" and (not app_key or not app_secret):
         raise ValueError(
-            "WEBULL_APP_KEY / WEBULL_APP_SECRET are not set — generate sandbox keys "
-            "in the Webull Developer Console (paperTrade / UAT)"
+            "WEBULL_APP_KEY / WEBULL_APP_SECRET are required for the legacy "
+            "Webull sandbox provider"
         )
 
-    account_id = _env(env, "WEBULL_ACCOUNT_ID", "").strip()
+    account_id = _env(
+        env, "MOOMOO_ACCOUNT_ID" if trade_provider == "moomoo" else "WEBULL_ACCOUNT_ID", ""
+    ).strip()
 
     environment = _env(env, "WEBULL_ENVIRONMENT", "sandbox").lower()
-    if environment not in _SANDBOX_ALIASES:
-        raise ValueError(
-            "WEBULL_ENVIRONMENT must name the sandbox (sandbox/uat/paper). "
-            "This bot refuses to run against production — real trading is out of scope."
-        )
-
-    region = _env(env, "WEBULL_REGION", "my").lower()
-    if region not in SANDBOX_HOSTS:
-        raise ValueError(
-            f"WEBULL_REGION={region!r} has no sandbox host configured "
-            f"(supported: {', '.join(sorted(SANDBOX_HOSTS))})"
-        )
+    if trade_provider == "webull":
+        if environment not in _SANDBOX_ALIASES:
+            raise ValueError(
+                "WEBULL_ENVIRONMENT must name the sandbox (sandbox/uat/paper). "
+                "This bot refuses to run against production — real trading is out of scope."
+            )
+        region = _env(env, "WEBULL_REGION", "my").lower()
+        if region not in SANDBOX_HOSTS:
+            raise ValueError(
+                f"WEBULL_REGION={region!r} has no sandbox host configured "
+                f"(supported: {', '.join(sorted(SANDBOX_HOSTS))})"
+            )
+        sandbox_host = SANDBOX_HOSTS[region]
+    else:
+        region = "us"
+        sandbox_host = ""
 
     fast = _env_int(env, "STRATEGY_FAST", 20)
     slow = _env_int(env, "STRATEGY_SLOW", 50)
@@ -181,16 +243,41 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
     ):
         raise ValueError("risk limits must be positive (notional > 0, positions >= 1, loss > 0)")
 
+    symbols = _env_symbols(env)
+    if trade_provider == "moomoo":
+        for symbol in symbols:
+            if "." in symbol:
+                prefix, _, instrument = symbol.partition(".")
+                if prefix != moomoo_market_prefix or not instrument:
+                    raise ValueError(
+                        f"STRATEGY_SYMBOLS contains non-US instrument {symbol!r}; "
+                        "Moomoo rebuild supports US stocks/ETFs only"
+                    )
+            elif symbol.isdigit():
+                raise ValueError(
+                    f"STRATEGY_SYMBOLS contains ambiguous numeric ticker {symbol!r}; "
+                    "use an explicit US symbol, not a Malaysian ticker"
+                )
+
     return Settings(
         telegram_token=telegram_token,
         owner_id=owner_id,
         webull_app_key=app_key,
         webull_app_secret=app_secret,
-        webull_account_id=account_id,
+        webull_account_id=account_id if trade_provider == "webull" else "",
         region=region,
         environment="sandbox",
-        sandbox_host=SANDBOX_HOSTS[region],
-        symbols=_env_symbols(env),
+        sandbox_host=sandbox_host,
+        trade_provider=trade_provider,
+        moomoo_access_token=moomoo_access_token,
+        moomoo_refresh_token=moomoo_refresh_token,
+        moomoo_client_id=moomoo_client_id,
+        moomoo_client_secret=moomoo_client_secret,
+        moomoo_account_id=account_id if trade_provider == "moomoo" else "",
+        moomoo_base_url=moomoo_base_url,
+        moomoo_market_prefix=moomoo_market_prefix,
+        moomoo_market_id=moomoo_market_id,
+        symbols=symbols,
         fast=fast,
         slow=slow,
         timespan=_env(env, "STRATEGY_TIMESPAN", "M60").upper(),
