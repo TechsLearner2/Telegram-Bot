@@ -145,3 +145,60 @@ def test_readiness_gate_thresholds_default_and_env():
     assert tuned.ready_min_win_rate == 40.0
     assert tuned.ready_max_dd_pct == 25.0
     assert tuned.ready_min_days == 7
+
+
+def _moomoo_env(**overrides):
+    env = {
+        "TELEGRAM_BOT_TOKEN": "123:TEST",
+        "TRADE_OWNER_ID": "7",
+        "MOOMOO_ACCESS_TOKEN": "token-test",
+    }
+    env.update(overrides)
+    return env
+
+
+def test_moomoo_is_default_for_new_environment():
+    settings = load_settings(_moomoo_env())
+    assert settings.trade_provider == "moomoo"
+    assert settings.region == "us"
+    assert settings.sandbox_host == ""
+    assert settings.moomoo_market_prefix == "US"
+    assert settings.moomoo_market_id == 100
+    assert settings.max_universe == 20
+
+
+def test_explicit_moomoo_wins_over_legacy_webull_variables():
+    settings = load_settings(
+        _moomoo_env(TRADE_PROVIDER="moomoo", WEBULL_APP_KEY="old", WEBULL_APP_SECRET="old")
+    )
+    assert settings.trade_provider == "moomoo"
+    assert settings.webull_account_id == ""
+
+
+def test_moomoo_refresh_token_can_be_used_without_access_token():
+    settings = load_settings(
+        _moomoo_env(MOOMOO_ACCESS_TOKEN="", MOOMOO_REFRESH_TOKEN="refresh", MOOMOO_CLIENT_ID="client")
+    )
+    assert settings.moomoo_refresh_token == "refresh"
+    assert settings.moomoo_client_id == "client"
+
+
+def test_moomoo_requires_oauth_credential():
+    with pytest.raises(ValueError, match="MOOMOO_ACCESS_TOKEN"):
+        load_settings(_moomoo_env(MOOMOO_ACCESS_TOKEN=""))
+    with pytest.raises(ValueError, match="MOOMOO_CLIENT_ID"):
+        load_settings(_moomoo_env(MOOMOO_ACCESS_TOKEN="", MOOMOO_REFRESH_TOKEN="refresh"))
+
+
+def test_moomoo_rejects_malaysia_and_ambiguous_symbols():
+    with pytest.raises(ValueError, match="US stocks/ETFs only"):
+        load_settings(_moomoo_env(MOOMOO_MARKET_PREFIX="BMS", MOOMOO_MARKET_ID="999"))
+    with pytest.raises(ValueError, match="ambiguous"):
+        load_settings(_moomoo_env(STRATEGY_SYMBOLS="1155"))
+    with pytest.raises(ValueError, match="non-US"):
+        load_settings(_moomoo_env(STRATEGY_SYMBOLS="BMS.1155"))
+
+
+def test_moomoo_rejects_non_official_host():
+    with pytest.raises(ValueError, match="official"):
+        load_settings(_moomoo_env(MOOMOO_BASE_URL="https://example.com"))

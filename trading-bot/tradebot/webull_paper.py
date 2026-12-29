@@ -15,6 +15,7 @@ import uuid
 from typing import Any
 
 from .config import SANDBOX_HOSTS, Settings
+from .paper_errors import PaperTradingError
 
 logger = logging.getLogger("tradebot.webull")
 
@@ -23,10 +24,6 @@ ORDER_INSTRUMENT_TYPE = "EQUITY"
 ORDER_SESSION = "CORE"          # regular trading hours only
 ORDER_TIF = "DAY"
 ORDER_ENTRUST_TYPE = "QTY"
-
-
-class PaperTradingError(RuntimeError):
-    """Raised when the sandbox API rejects a call or returns an unexpected shape."""
 
 
 # Equity keys seen across Webull/SDK payload generations, newest first.

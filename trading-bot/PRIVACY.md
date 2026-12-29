@@ -1,43 +1,52 @@
-# Privacy Policy — WEBULL AI BOT (`@webull_ai_arenabot`)
+# Privacy Policy — Telegram Paper Trading Bot (`@webull_ai_arenabot`)
 
-*Last updated: 17 December 2026*
+*Last updated: 15 December 2026*
 
 ## Summary
 
-This bot is a **personal, owner-operated paper-trading assistant**. It trades
-only in Webull's **sandbox (play money)**. It has no users other than its
-owner, shows no ads, and sells no data — because there is nothing to sell.
+This is a personal, owner-operated paper-trading assistant. The current Moomoo
+configuration is intended for **US stocks/ETFs in simulated paper trading**.
+It has no advertising or data-sales model. Live-money trading is not enabled by
+the Moomoo client.
 
-## What we store
+## What the bot stores
 
-| Data | Where | For how long |
+| Data | Where | Purpose / retention |
 |---|---|---|
-| Your Telegram user ID (the owner ID) | Environment variable on the hosting server | As long as the bot runs |
-| Trade events, order records, day-start equity, kill-switch flag | SQLite database on the hosting server | Until the next restart/redeploy (the disk is ephemeral) |
-| Webull **sandbox** App Key / App Secret | Environment variables on the hosting server | As long as the bot runs |
+| Telegram owner/user IDs and authorization state | Environment and SQLite | Command authorization and passcode controls |
+| Trade events, order records, positions snapshots, day-start equity, kill-switch flag | SQLite on the hosting service | Trading journal, risk controls, and diagnostics |
+| Chat messages, conversation context, and learned preferences | SQLite | AI/research context and owner-requested learning features |
+| Moomoo OAuth access/refresh tokens and optional client secret | Hosting environment variables | API authentication and token renewal; not written to source control |
+| Optional AI/OpenRouter and Render configuration | Hosting environment variables | Optional advisor and deployment persistence |
 
-## What we do NOT store
+SQLite retention depends on the hosting disk. Render's ephemeral disk may be
+reset on redeploy; a persistent disk retains its data until deleted.
 
-- **Message content** — commands are processed in memory; your chat text is
-  never written to our database.
-- Media, contacts, or location.
-- Any real-money broker credentials (only sandbox/paper keys are accepted;
-  production endpoints are unreachable by design).
+## What the bot does not intentionally store or expose
+
+- Moomoo access tokens, refresh tokens, client secrets, Telegram tokens, AI
+  keys, or passcodes in commits, URLs, or application logs.
+- Live-money order requests through the Moomoo paper client.
+- Advertising identifiers, contacts, or precise location data.
+
+The adapter does not log authorization headers. Hosting providers and connected
+AI services may process data according to their own privacy policies.
 
 ## Third parties
 
-- **Telegram** — message delivery, per [Telegram's Privacy Policy](https://telegram.org/privacy).
-- **Webull (sandbox API)** — order placement and market data for your
-  paper-trading account only.
-- **Render** — hosting (environment variables and database).
-- **GitHub Actions** — sends an HTTP keep-alive ping to the bot's
-  `/health` endpoint every 10 minutes (the URL only, no content).
+- **Telegram** — message delivery, under [Telegram's Privacy Policy](https://telegram.org/privacy).
+- **Moomoo OpenAPI** — US quote data and simulated paper-account data/orders.
+- **OpenRouter or another configured AI provider** — optional advisor/research
+  requests, only when those features are enabled and configured.
+- **Render** — hosting, environment variables, and database storage.
+- **GitHub Actions** — optional HTTP keep-alive ping to `/health`; no chat content.
 
 ## Data deletion
 
-The database is wiped on every restart/redeploy. To erase everything
-immediately, delete the bot chat in Telegram and remove the service on
-Render.
+To erase stored bot data, delete the SQLite database and associated hosting
+storage, remove the service/environment credentials, and delete the bot chat in
+Telegram. To revoke API access, follow Moomoo's OAuth revocation/authorization
+instructions and remove the registered client when appropriate.
 
 ## Contact
 

@@ -18,7 +18,12 @@ from .config import Settings
 from .risk import check_entry, check_exit, resolve_caps
 from .store import Store
 from .strategy import BUY, SELL, generate_for, resolve_strategy
-from .webull_paper import WebullPaperClient, _body_ok, build_order, rejection_reason
+from .paper_orders import (
+    body_ok as _body_ok,
+    build_order,
+    cancellation_id,
+    rejection_reason,
+)
 
 logger = logging.getLogger("tradebot.executor")
 
@@ -45,10 +50,10 @@ STALE_BAR_SECONDS = 3 * 3600
 def _bar_epoch(raw) -> float:
     """Bar `time` → epoch seconds. NEVER raises.
 
-    Production Webull bars carry ISO strings such as
-    '2026-12-09T17:30:00.000+0000' (this exact format crashed the cycle
-    before this helper existed); fixtures carry ints; a broken value must
-    degrade to 0.0 (fallback path), never kill the trading loop.
+    Legacy Webull bars carry ISO strings such as
+    '2026-12-09T17:30:00.000+0000'; Moomoo supplies Unix milliseconds and
+    fixtures may carry ints.  A broken value degrades to 0.0 (fallback path),
+    never killing the trading loop.
     """
     if isinstance(raw, bool):
         return 0.0
@@ -114,7 +119,7 @@ class TradingExecutor:
     def __init__(
         self,
         settings: Settings,
-        client: WebullPaperClient,
+        client: Any,
         store: Store,
         *,
         now_fn=None,
@@ -205,10 +210,8 @@ class TradingExecutor:
                 )
                 cancelled = 0
                 for order in open_orders:
-                    client_order_id = (
-                        order.get("clientOrderOrderId")
-                        or order.get("client_order_id")
-                        or order.get("clientOrderId")
+                    client_order_id = cancellation_id(
+                        order, provider=getattr(self.client, "provider", "webull")
                     )
                     if not client_order_id:
                         continue
@@ -407,8 +410,16 @@ class TradingExecutor:
     async def _submit(
         self, symbol: str, side: str, qty: int, price: float, order_type: str = "LIMIT"
     ) -> str:
-        """Preview first, place only on a clean preview — every step logged."""
-        orders = build_order(symbol, side, qty, price, order_type=order_type)
+        """Preflight first, place only after a clean provider response."""
+        orders = build_order(
+            symbol,
+            side,
+            qty,
+            price,
+            order_type=order_type,
+            provider=getattr(self.client, "provider", "webull"),
+            market_prefix=getattr(self.settings, "moomoo_market_prefix", "US"),
+        )
         client_order_id = orders[0]["client_order_id"]
         loop = asyncio.get_running_loop()
 
@@ -420,7 +431,7 @@ class TradingExecutor:
         if not preview_ok:
             self.store.log_order(client_order_id, symbol, side, qty, price, "preview_rejected", str(preview_body)[:300])
             self.store.log_event("preview_rejected", f"{side} {symbol} x{qty}: {str(preview_body)[:200]}")
-            if isinstance(preview_body, dict) and not _body_ok(preview_body):
+            if isinstance(preview_body, dict) and not _body_ok(preview_body, provider=getattr(self.client, "provider", "webull")):
                 # HTTP 200 with code!=0: the API deliberately rejected it —
                 # tell the owner (throttled). Transient failures stay log-only.
                 reason = rejection_reason(preview_body)
@@ -453,7 +464,7 @@ class TradingExecutor:
                 await self._notify(
                     f"🔔 PAPER TRADE: {side} {symbol} x{qty} @ {price:,.2f} — submitted"
                 )
-        elif isinstance(place_body, dict) and not _body_ok(place_body):
+        elif isinstance(place_body, dict) and not _body_ok(place_body, provider=getattr(self.client, "provider", "webull")):
             # HTTP 200 with code!=0 = deliberate rejection → owner DM
             # (throttled). HTTP-level failures stay log-only, no spam.
             reason = rejection_reason(place_body)

@@ -1,4 +1,4 @@
-"""/ai — owner-only trading advisor over live SANDBOX state.
+"""/ai — owner-only trading advisor over live paper-account state.
 
 Design contract (hard rule):
   The model only READS state and produces analysis. This module has no
@@ -38,12 +38,12 @@ from .strategy import generate_for, resolve_strategy, signal_param_names, strate
 
 logger = logging.getLogger("tradebot.ai")
 
-# Hard bound on state gathering: a hung sandbox API call must degrade to a
+# Hard bound on state gathering: a hung paper API call must degrade to a
 # visible timeout reply, never to silence.
 STATE_TIMEOUT_SECONDS = 35.0
 
 SYSTEM_PROMPT = (
-    "You are the trading advisor inside a Webull SANDBOX paper-trading bot "
+    "You are the trading advisor inside a simulated paper-trading bot "
     "(play money, simulated fills, delayed data).\n"
     "HARD RULES:\n"
     "1. You ADVISE ONLY. Never instruct anyone to execute, cancel, or schedule "
@@ -116,7 +116,7 @@ def _time_line() -> str:
 
 
 async def build_state_block(services: SimpleNamespace) -> str:
-    """Assemble the live sandbox snapshot the model is allowed to see.
+    """Assemble the live paper-account snapshot the model is allowed to see.
 
     Every section is independently guarded: one flaky API call degrades to
     "unavailable" instead of breaking the whole question.
@@ -124,7 +124,7 @@ async def build_state_block(services: SimpleNamespace) -> str:
     settings = services.settings
     store = services.store
     loop = asyncio.get_running_loop()
-    lines: list[str] = ["LIVE STATE — Webull SANDBOX paper account:"]
+    lines: list[str] = ["LIVE STATE — simulated paper account:"]
 
     async def _read(job):
         """Run a sync client read off-loop; return the value or the error."""
@@ -217,7 +217,7 @@ async def build_state_block(services: SimpleNamespace) -> str:
             pass
         return out
 
-    # All symbols fetch in parallel — serial Webull calls added seconds.
+    # All symbols fetch in parallel — serial provider calls added seconds.
     for symbol_lines in await asyncio.gather(*(_symbol_lines(s) for s in universe)):
         lines.extend(symbol_lines)
 
@@ -315,7 +315,7 @@ def extract_tickers(text: str) -> list[str]:
 
 
 async def build_ticker_block(services: SimpleNamespace, text: str) -> str:
-    """Live sandbox snapshot for every ticker mentioned in the message."""
+    """Live paper snapshot for every ticker mentioned in the message."""
     tickers = extract_tickers(text)
     if not tickers:
         return ""
@@ -323,7 +323,7 @@ async def build_ticker_block(services: SimpleNamespace, text: str) -> str:
     loop = asyncio.get_running_loop()
     strategy_name = resolve_strategy(services.store, settings)
     fast_name, slow_name = signal_param_names(strategy_name, settings)
-    lines = ["ON-DEMAND TICKER ANALYSIS (mentioned in your message, SANDBOX data):"]
+    lines = ["ON-DEMAND TICKER ANALYSIS (mentioned in your message, simulated paper data):"]
 
     async def _ticker_line(sym: str) -> str:
         try:
@@ -492,7 +492,7 @@ async def researcher(
 
 
 async def cmd_research(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Command: research a question over the live web + sandbox state."""
+    """Command: research a question over the live web + paper-account state."""
     services = _services(context)
     user = update.effective_user
     message = update.effective_message
@@ -538,7 +538,7 @@ async def cmd_research(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     except (asyncio.TimeoutError, TimeoutError):
         logger.warning("research state gathering timed out after %.0fs", STATE_TIMEOUT_SECONDS)
         return await message.reply_text(
-            "🤖 Research timed out while gathering live state — the sandbox API "
+            "🤖 Research timed out while gathering live state — the paper API "
             "may be slow; try again in a moment."
         )
     except httpx.HTTPStatusError as exc:
@@ -870,7 +870,7 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     except (asyncio.TimeoutError, TimeoutError):
         logger.warning("AI state gathering timed out after %.0fs", STATE_TIMEOUT_SECONDS)
         return await _reply(
-            "🤖 AI request timed out while gathering live state — the sandbox API "
+            "🤖 AI request timed out while gathering live state — the paper API "
             "may be slow; try again in a moment."
         )
     except httpx.HTTPStatusError as exc:

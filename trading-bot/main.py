@@ -19,8 +19,9 @@ from tradebot import ai, auth, handlers, keepalive  # noqa: E402
 from tradebot.config import load_settings  # noqa: E402
 from tradebot.executor import TradingExecutor  # noqa: E402
 from tradebot.health import start_health_server  # noqa: E402
+from tradebot.paper_client import create_paper_client  # noqa: E402
+from tradebot.paper_errors import PaperTradingError  # noqa: E402
 from tradebot.store import Store  # noqa: E402
-from tradebot.webull_paper import PaperTradingError, WebullPaperClient  # noqa: E402
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -38,27 +39,33 @@ def main() -> int:
         log.error("configuration error: %s", exc)
         return 1
 
-    # Keep SDK artifacts (2FA token cache, SDK logs) inside the git-ignored data dir.
+    # Keep legacy Webull SDK artifacts inside the git-ignored data dir.  The
+    # Moomoo path uses OAuth bearer tokens and does not create SDK cache files.
     data_dir = Path(settings.db_path).resolve().parent
     data_dir.mkdir(parents=True, exist_ok=True)
-    os.environ.setdefault("WEBULL_OPENAPI_TOKEN_DIR", str(data_dir / "tokens"))
+    if settings.trade_provider == "webull":
+        os.environ.setdefault("WEBULL_OPENAPI_TOKEN_DIR", str(data_dir / "tokens"))
 
     try:
-        client = WebullPaperClient(settings)
+        client = create_paper_client(settings)
     except PaperTradingError as exc:
-        log.error("cannot create sandbox client: %s", exc)
+        log.error("cannot create paper client: %s", exc)
         return 1
 
     store = Store(settings.db_path)
     store.ensure_boot_halted()
     executor = TradingExecutor(settings, client, store)
-    store.log_event("boot", f"sandbox region={settings.region} host={settings.sandbox_host}")
+    store.log_event(
+        "boot",
+        f"provider={settings.trade_provider} region={settings.region} "
+        f"paper_only=true host={settings.sandbox_host or settings.moomoo_base_url}",
+    )
 
     start_health_server(
         settings.port,
         status_fn=lambda: (
-            f"mode=SANDBOX region={settings.region} "
-            f"killed={'1' if store.killed else '0'}"
+            f"mode=PAPER provider={settings.trade_provider} "
+            f"region={settings.region} killed={'1' if store.killed else '0'}"
         ),
     )
     # Ping our own public /health every 10 min so Render never spins the
@@ -138,9 +145,10 @@ def main() -> int:
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ai.text_message))
 
     log.info(
-        "starting paper-trading bot (SANDBOX %s → %s, symbols=%s)",
+        "starting paper-trading bot (provider=%s region=%s host=%s, symbols=%s)",
+        settings.trade_provider,
         settings.region,
-        settings.sandbox_host,
+        settings.sandbox_host or settings.moomoo_base_url,
         ",".join(store.get_symbols(settings.symbols)),
     )
     application.run_polling(allowed_updates=["message"])
@@ -218,10 +226,15 @@ def _make_post_init(executor: TradingExecutor, settings, store: Store):
             state = "Trading is HALTED — send /resume to arm."
         else:
             state = "Trading is ARMED — signals evaluate during market hours."
+        mode = (
+            "MOOMOO SIMULATED US"
+            if settings.trade_provider == "moomoo"
+            else f"SANDBOX {settings.region}"
+        )
         try:
             await application.bot.send_message(
                 chat_id=settings.owner_id,
-                text=f"🤖 Trading bot online (SANDBOX {settings.region}). {state} "
+                text=f"🤖 Trading bot online ({mode}). {state} "
                 "Use /status for details.",
             )
         except Exception:  # noqa: BLE001 — owner may not have opened the bot yet

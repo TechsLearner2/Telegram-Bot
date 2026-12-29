@@ -52,6 +52,7 @@ def _services(**settings_overrides):
     base = dict(
         telegram_token="t",
         owner_id=OWNER,
+        trade_provider="webull",
         webull_app_key="k",
         webull_app_secret="s",
         region="us",
