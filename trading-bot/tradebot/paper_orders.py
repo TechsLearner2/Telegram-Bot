@@ -1,15 +1,18 @@
-"""Provider-neutral order construction and response handling.
+"""Moomoo order construction and response handling.
 
-The executor only deals with these helpers.  Webull remains a legacy provider
-(and its original builder is retained for compatibility), while Moomoo orders
-use a small normalized shape which ``MoomooPaperClient`` converts to Moomoo's
-wire format.
+The executor deals only with the normalized shape produced here. The Moomoo
+adapter converts it to Moomoo's wire format at the HTTP boundary.
 """
 from __future__ import annotations
 
 import math
 import uuid
 from typing import Any
+
+
+def _require_moomoo(provider: str) -> None:
+    if provider != "moomoo":
+        raise ValueError("only the Moomoo paper-trading provider is supported")
 
 
 def build_order(
@@ -23,21 +26,8 @@ def build_order(
     provider: str = "moomoo",
     market_prefix: str = "US",
 ) -> list[dict[str, Any]]:
-    """Build one order without ever attaching a price to a MARKET order.
-
-    ``provider=webull`` delegates to the legacy SDK shape.  The Moomoo shape is
-    intentionally normalized rather than Webull-shaped: the Moomoo adapter
-    adds the account market ID and numeric enum values at the HTTP boundary.
-    """
-    if provider == "webull":
-        # Lazy import keeps the new Moomoo path independent of the Webull SDK.
-        from .webull_paper import build_order as legacy_build_order
-
-        return legacy_build_order(
-            symbol, side, quantity, limit_price, client_order_id, order_type
-        )
-    if provider != "moomoo":
-        raise ValueError(f"unsupported paper provider {provider!r}")
+    """Build one Moomoo order without attaching a price to a MARKET order."""
+    _require_moomoo(provider)
     if side not in ("BUY", "SELL"):
         raise ValueError(f"unsupported side {side!r}")
     if quantity < 1:
@@ -75,13 +65,14 @@ def build_order(
     return [order]
 
 
-def body_ok(body: Any, *, provider: str = "webull") -> bool:
-    """Interpret both Moomoo ``ret_code`` and legacy Webull ``code`` errors.
+def body_ok(body: Any, *, provider: str = "moomoo") -> bool:
+    """Interpret Moomoo's business response, including HTTP-200 errors.
 
-    Moomoo also uses ``code`` for a security symbol in some payloads, so a
-    non-numeric string ``code`` is not treated as a Webull response error when
-    the caller explicitly selects the Moomoo provider.
+    Moomoo uses ``ret_code`` for most responses, but some payloads use ``code``
+    for a security symbol. A non-numeric string ``code`` is therefore not an
+    error when no Moomoo error field is present.
     """
+    _require_moomoo(provider)
     if not isinstance(body, dict):
         return True
     if "ret_code" in body:
@@ -89,15 +80,18 @@ def body_ok(body: Any, *, provider: str = "webull") -> bool:
             return int(body["ret_code"]) == 0
         except (TypeError, ValueError):
             return False
-    if provider == "moomoo":
-        error = body.get("error")
-        has_error = bool(error) or bool(body.get("errmsg")) or body.get("errcode") not in (None, 0, "0", "")
-        if has_error:
-            return False
+    error = body.get("error")
+    has_error = (
+        bool(error)
+        or bool(body.get("errmsg"))
+        or body.get("errcode") not in (None, 0, "0", "")
+    )
+    if has_error:
+        return False
     if "code" not in body:
         return True
     code = body["code"]
-    if provider == "moomoo" and isinstance(code, str) and not code.strip().lstrip("-").isdigit():
+    if isinstance(code, str) and not code.strip().lstrip("-").isdigit():
         return True
     try:
         return int(code) == 0
@@ -105,15 +99,14 @@ def body_ok(body: Any, *, provider: str = "webull") -> bool:
         return False
 
 
-def cancellation_id(order: dict[str, Any], *, provider: str = "webull") -> str:
-    """Return the identifier expected by the selected provider's cancel API."""
-    if provider == "moomoo":
-        keys = ("order_id", "orderId", "clientOrderOrderId", "client_order_id", "clientOrderId")
-    else:
-        # Webull's SDK cancel_order expects the client order ID, not the
-        # broker's numeric orderId.  Keep that legacy behavior intact.
-        keys = ("clientOrderOrderId", "client_order_id", "clientOrderId", "order_id", "orderId")
-    for key in keys:
+def cancellation_id(order: dict[str, Any], *, provider: str = "moomoo") -> str:
+    """Return Moomoo's server order ID, or an empty string if unavailable.
+
+    A local client remark is never used as a cancellation ID: after a restart
+    the adapter resolves it against Today's Orders before calling cancel.
+    """
+    _require_moomoo(provider)
+    for key in ("order_id", "orderId"):
         value = order.get(key)
         if value:
             return str(value)

@@ -6,8 +6,8 @@ def _settings(**overrides) -> Settings:
     base = dict(
         telegram_token="t",
         owner_id=7,
-        webull_app_key="k",
-        webull_app_secret="s",
+        trade_provider="moomoo",
+        moomoo_access_token="token-test",
         per_trade_notional=1000.0,
         max_positions=2,
         daily_max_loss=100.0,

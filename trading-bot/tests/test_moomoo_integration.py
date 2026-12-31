@@ -70,9 +70,9 @@ async def test_executor_keeps_strategy_limit_price_for_moomoo():
     assert client.placed[0][0]["limit_price"] == "123.4500"
 
 
-def test_moomoo_help_describes_simulated_preflight_not_webull_sandbox():
+def test_moomoo_help_describes_simulated_preflight_and_disabled_live_trading():
     text = handlers._help_text(_settings())
     assert "Moomoo SIMULATED" in text
     assert "/watchlist moomoo" in text
     assert "sim-trade" in text
-    assert "Webull" not in text
+    assert "live trading is disabled" in text

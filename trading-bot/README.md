@@ -20,7 +20,7 @@ The Telegram handle and hosting service are independent of the broker.
 - **Simulated accounts only.** The client selects an account returned by
   `GET /api/v1.0/sim-trade/accounts` with the configured US market ID. A pinned
   `MOOMOO_ACCOUNT_ID` must match that simulated account list.
-- **Preflight, not a fake preview.** Moomoo's simulated API has no Webull-style
+- **Preflight, not a fake preview.** Moomoo's simulated API has no full
   order-preview endpoint. Before placement the bot calls `max-buy-sell` to check
   available quantity. Final acceptance still depends on the place-order
   response and its `ret_code`; HTTP 200 alone is never treated as success.
@@ -48,9 +48,9 @@ tradebot.executor  ── US market hours, TRADE_POLL_SECONDS
 SQLite (events, orders, kill flag, day-start equity, runtime state)
 ```
 
-The provider adapter is `tradebot/moomoo_paper.py`. Provider-neutral order
-construction and response handling live in `paper_orders.py`; startup selects
-the client through `paper_client.py`.
+The Moomoo adapter is `tradebot/moomoo_paper.py`. Order construction and
+response handling live in `paper_orders.py`; startup creates the sole supported
+client through `paper_client.py`.
 
 ## Setup
 
@@ -110,7 +110,7 @@ account and the scopes granted during OAuth consent.
 
 | Command | Behavior |
 |---|---|
-| `/status` | Provider/mode, market state, equity, daily P&L, positions, risk state |
+| `/status` | Moomoo simulated mode, market state, equity, daily P&L, positions, risk state |
 | `/accounts` | List simulated accounts and reconcile the selected account |
 | `/positions` | Open simulated positions |
 | `/buy <TICKER> <QTY>` | Owner MARKET buy; no limit price is sent |
@@ -125,7 +125,7 @@ account and the scopes granted during OAuth consent.
 | `/patterns [SYM]` | Rule-based candlestick analysis |
 | `/research <question>` | Live web research plus paper state when enabled |
 | `/briefing`, `/autoresearch` | Owner-controlled research automation |
-| `/help` | Command help with provider-specific safety wording |
+| `/help` | Command help with Moomoo simulated-trading safety wording |
 
 Only the owner can perform privileged commands. The optional passcode lock
 controls read access for other users; it never grants trading privileges.
@@ -141,14 +141,6 @@ Plain messages and `/research` can use the configured OpenRouter-compatible
 advisor and trained knowledge base. The advisor reads paper state and returns
 analysis; it does not place orders. AI keys and model settings are optional and
 are documented in `.env.example`.
-
-## Legacy Webull compatibility
-
-`TRADE_PROVIDER=webull` retains the old sandbox client and its fixed sandbox
-host map. Existing deployments with Webull keys and no explicit provider are
-auto-detected as legacy so they do not break during migration. New Moomoo
-configurations should set `TRADE_PROVIDER=moomoo` explicitly. Webull remains
-paper-only; selecting it does not enable live trading either.
 
 ## Known limitations
 

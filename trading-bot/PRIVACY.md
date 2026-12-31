@@ -1,4 +1,4 @@
-# Privacy Policy — Telegram Paper Trading Bot (`@webull_ai_arenabot`)
+# Privacy Policy — Telegram Paper Trading Bot
 
 *Last updated: 15 December 2026*
 

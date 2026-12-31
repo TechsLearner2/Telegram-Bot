@@ -24,32 +24,32 @@ from .paper_orders import cancellation_id
 logger = logging.getLogger("tradebot.handlers")
 
 HELP_TEXT = (
-    "📈 *Paper Trading Bot* — Webull SANDBOX (play money)\n"
+    "📈 *Paper Trading Bot* — Moomoo SIMULATED (paper money)\n"
     "\n"
     "*Commands*\n"
     "/status — mode, equity, daily P&L, risk state\n"
-    "/accounts — list sandbox accounts (match the app, pin the right one)\n"
-    "/positions — open sandbox positions\n"
+    "/accounts — list simulated accounts (match the app, pin the right one)\n"
+    "/positions — open simulated positions\n"
     "/log [n] — last n state changes (default 10)\n"
     "/chatlog [n] — read the stored conversation, user + bot (owner)\n"
     "/learn — what the bot learned from your chats (owner)\n"
     "/backtest AAPL [fast] [slow] — SMA cross backtest with fees\n"
     "/symbols — active trading universe\n"
     "/watchlist — view or SET your whole list in one message (owner)\n"
-    "/watchlist webull [name] — import your Webull app watchlist via API\n"
+    "/watchlist moomoo [name] — import your Moomoo app watchlist via API\n"
     "/strategy [ema921] — view/confirm the live strategy (owner)\n"
     "/risk — view/set % risk caps + stop-loss (owner)\n"
     "/stats — trading journal: win rate, expectancy, P&L\n"
     "/readiness — paper→live gate: 7 PASS/FAIL thresholds (owner)\n"
     "/addsym TSLA [AMD …] · /delsym TSLA — trade ANY stock (owner)\n"
-    "/buy <TICKER> <QTY> — market-buy ANY stock right now (owner)\n"
+    "/buy <TICKER> <QTY> — market-buy ANY US stock right now (owner)\n"
     "/sell <TICKER> [QTY] — market-sell now, all if QTY omitted (owner)\n"
     "/kill — halt trading + cancel open orders (owner)\n"
     "/resume — clear the kill switch (owner)\n"
     "/help — this message\n"
     "\n"
     "*AI advisor*\n"
-    "💬 Just send me a message — I answer from live sandbox state + a trained "
+    "💬 Just send me a message — I answer from live simulated state + a trained "
     "trading knowledge base. Advisory only; the AI never places orders.\n"
     "/research <question> — live web research (needs AI_WEB_SEARCH=1)\n"
     "/patterns [SYM] — candlestick pattern scan of a ticker (owner)\n"
@@ -62,8 +62,9 @@ HELP_TEXT = (
     "/setpasscode <code|off> · /allow <id> · /revoke <id>\n"
     "/ban <id> · /unban <id> · /breaches\n"
     "\n"
-    "_Every order is previewed before it is placed. This bot cannot reach "
-    "production Webull endpoints — sandbox hosts only._"
+    "_Every order gets a Moomoo max-buy/sell preflight before simulated "
+    "placement. Only /api/v1.0/sim-trade/ order endpoints are used; "
+    "live trading is disabled._"
 )
 
 
@@ -71,29 +72,9 @@ def _services(context: ContextTypes.DEFAULT_TYPE) -> SimpleNamespace:
     return context.bot_data["services"]
 
 
-def _provider(settings) -> str:
-    return str(getattr(settings, "trade_provider", "moomoo") or "moomoo").lower()
-
-
 def _help_text(settings) -> str:
-    """Keep legacy help stable while describing Moomoo's actual guarantees."""
-    if _provider(settings) != "moomoo":
-        return HELP_TEXT
-    return (
-        HELP_TEXT.replace("Webull SANDBOX", "Moomoo SIMULATED")
-        .replace("list sandbox accounts", "list simulated accounts")
-        .replace("open sandbox positions", "open simulated positions")
-        .replace("/watchlist webull", "/watchlist moomoo")
-        .replace("your Webull app watchlist", "your Moomoo app watchlist")
-        .replace("live sandbox state", "live simulated state")
-        .replace(
-            "_Every order is previewed before it is placed. This bot cannot reach "
-            "production Webull endpoints — sandbox hosts only._",
-            "_Every order gets a Moomoo max-buy/sell preflight before simulated "
-            "placement. Only /api/v1.0/sim-trade/ order endpoints are used; "
-            "live trading is disabled._",
-        )
-    )
+    """Return the Moomoo-only command and safety help."""
+    return HELP_TEXT
 
 
 def _authorized(update: Update, services: SimpleNamespace) -> bool:
@@ -255,25 +236,16 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     acct_line = ""
     resolve = getattr(services.client, "resolve_account", None)
-    provider = _provider(settings)
     if callable(resolve):
         try:
-            account_pin = (
-                getattr(settings, "moomoo_account_id", "")
-                if provider == "moomoo"
-                else getattr(settings, "webull_account_id", "")
-            )
+            account_pin = getattr(settings, "moomoo_account_id", "")
             pinned = " (pinned)" if account_pin else ""
             acct_line = f"Account: {resolve()}{pinned}\n"
         except Exception:  # noqa: BLE001 — diagnostic only
             acct_line = ""
 
     killed = store.killed
-    mode = (
-        "SIMULATED · Moomoo US (market_id=100)"
-        if provider == "moomoo"
-        else f"SANDBOX ({settings.region} · {settings.sandbox_host})"
-    )
+    mode = "SIMULATED · Moomoo US (market_id=100)"
     text = (
         "📈 *Paper trading status*\n"
         f"Mode: {mode}\n"
@@ -294,10 +266,9 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def cmd_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Owner: list paper accounts so app-vs-bot mismatches are visible."""
     services = _services(context)
-    provider = _provider(services.settings)
-    account_env = "MOOMOO_ACCOUNT_ID" if provider == "moomoo" else "WEBULL_ACCOUNT_ID"
-    account_label = "Simulated" if provider == "moomoo" else "Sandbox"
-    app_provider = "Moomoo" if provider == "moomoo" else "Webull"
+    account_env = "MOOMOO_ACCOUNT_ID"
+    account_label = "Simulated"
+    app_provider = "Moomoo"
     if not _authorized(update, services):
         return await _deny(update)
     message = update.effective_message
@@ -515,8 +486,7 @@ async def cmd_positions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     except Exception as exc:  # noqa: BLE001
         return await update.effective_message.reply_text(f"Failed to fetch positions: {exc}")
     if not positions:
-        label = "simulated" if _provider(services.settings) == "moomoo" else "sandbox"
-        return await update.effective_message.reply_text(f"No open {label} positions.")
+        return await update.effective_message.reply_text("No open simulated positions.")
     lines = [f"• {symbol}: {qty:g} share(s)" for symbol, qty in sorted(positions.items())]
     await update.effective_message.reply_text("Open positions:\n" + "\n".join(lines))
 
@@ -641,13 +611,11 @@ async def cmd_kill(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         open_orders = await asyncio.get_running_loop().run_in_executor(None, services.client.open_orders)
         for order in open_orders:
-            client_order_id = cancellation_id(
-                order, provider=_provider(services.settings)
-            )
-            if not client_order_id:
+            order_id = cancellation_id(order)
+            if not order_id:
                 continue
             ok, _ = await asyncio.get_running_loop().run_in_executor(
-                None, services.client.cancel, str(client_order_id)
+                None, services.client.cancel, str(order_id)
             )
             if ok:
                 cancelled += 1
@@ -886,9 +854,8 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     settings = services.settings
     default = settings.symbols
     active = store.get_symbols(default)
-    provider = _provider(settings)
-    provider_name = "Moomoo" if provider == "moomoo" else "Webull"
-    watchlist_command = "moomoo" if provider == "moomoo" else "webull"
+    provider_name = "Moomoo"
+    watchlist_command = "moomoo"
     args = list(context.args or [])
 
     if not args:
@@ -920,12 +887,12 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return await update.effective_message.reply_text(text)
 
     head = args[0].lower()
-    if head in {"webull", "moomoo", "pull", "import"}:
-        if head in {"webull", "moomoo"} and head != watchlist_command:
-            return await update.effective_message.reply_text(
-                f"This bot is configured for {provider_name}; use "
-                f"`/watchlist {watchlist_command} [name]`."
-            )
+    if head == "webull":
+        return await update.effective_message.reply_text(
+            "That provider is no longer supported. Use `/watchlist moomoo [name]` "
+            "or set tickers manually."
+        )
+    if head in {"moomoo", "pull", "import"}:
         loop = asyncio.get_running_loop()
         client = services.client
         try:
@@ -981,20 +948,11 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             symbols = await loop.run_in_executor(None, client.watchlist_symbols, wl_id)
         except Exception as exc:  # noqa: BLE001
             detail = str(exc)[:300]
-            if provider == "moomoo":
-                hint = (
-                    "Moomoo US paper quotes cannot resolve every instrument; "
-                    "use a US-stock/ETF-only watchlist. Non-US entries are not "
-                    "relabeled as US securities."
-                )
-            elif "INVALID_SYMBOL" in detail or "get_instruments" in detail:
-                hint = (
-                    "The US sandbox data can't resolve every instrument in "
-                    "that watchlist — common for non-US, OTC or crypto "
-                    "tickers (UAT carries US equities)."
-                )
-            else:
-                hint = "The sandbox couldn't read that watchlist's contents."
+            hint = (
+                "Moomoo US paper quotes cannot resolve every instrument; "
+                "use a US-stock/ETF-only watchlist. Non-US entries are not "
+                "relabeled as US securities."
+            )
             return await update.effective_message.reply_text(
                 f"❌ Watchlist import failed:\n{detail}\n\n"
                 f"{hint}\n\nOptions:\n"
@@ -1070,8 +1028,7 @@ async def build_daily_summary(services: SimpleNamespace) -> str:
     """Owner daily ping: equity, daily P&L, positions, universe, kill state."""
     settings = services.settings
     store = services.store
-    summary_mode = "SIMULATED" if _provider(services.settings) == "moomoo" else "SANDBOX"
-    lines = [f"📊 *Daily summary* (paper · {summary_mode})"]
+    lines = ["📊 *Daily summary* (paper · SIMULATED · Moomoo US)"]
     loop = asyncio.get_running_loop()
     try:
         equity = await loop.run_in_executor(None, services.client.balance)

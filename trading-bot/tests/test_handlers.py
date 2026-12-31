@@ -52,11 +52,8 @@ def _services(**settings_overrides):
     base = dict(
         telegram_token="t",
         owner_id=OWNER,
-        trade_provider="webull",
-        webull_app_key="k",
-        webull_app_secret="s",
-        region="us",
-        sandbox_host="api.sandbox.webull.com",
+        trade_provider="moomoo",
+        moomoo_access_token="token-test",
     )
     base.update(settings_overrides)
     return SimpleNamespace(
@@ -82,12 +79,12 @@ async def test_non_owner_is_denied():
 
 
 @pytest.mark.asyncio
-async def test_status_reports_sandbox_and_kill_state():
+async def test_status_reports_simulated_and_kill_state():
     services = _services()
     update = _update()
     await handlers.cmd_status(update, _context(services))
     text = await _reply_text(update)
-    assert "SANDBOX" in text
+    assert "SIMULATED" in text and "Moomoo" in text
     assert "Kill switch: 'off" not in text and "Kill switch: off" in text
     assert "EMA(9/21) pullback" in text
     assert "AAPL" in text
@@ -152,12 +149,12 @@ async def test_backtest_usage_and_param_validation():
 
 
 @pytest.mark.asyncio
-async def test_help_lists_commands_and_sandbox():
+async def test_help_lists_commands_and_simulated_mode():
     services = _services()
     update = _update()
     await handlers.cmd_help(update, _context(services))
     text = await _reply_text(update)
-    assert "/kill" in text and "/backtest" in text and "SANDBOX" in text
+    assert "/kill" in text and "/backtest" in text and "SIMULATED" in text
 
 
 # ── unlimited symbol universe ───────────────────────────────
@@ -421,18 +418,25 @@ async def test_watchlist_validation_and_denial():
     await handlers.cmd_watchlist(update, _context(services, ["TSLA"]))
     assert (await _reply_text(update)) == "Not authorized."
 
+    update = _update()
+    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    assert "no longer supported" in await _reply_text(update)
+    assert services.store.get_symbols(services.settings.symbols) == (
+        "AAPL", "MSFT", "NVDA",
+    )
 
-# ── /watchlist webull — API import ──────────────────────────
+
+# ── /watchlist moomoo — API import ──────────────────────────
 
 @pytest.mark.asyncio
-async def test_watchlist_webull_single_list_imports():
+async def test_watchlist_moomoo_single_list_imports():
     services = _services()
     services.client.list_watchlists = lambda: [{"watchlist_id": "w1", "name": "Tech"}]
     services.client.watchlist_symbols = lambda wl_id: ["tsla", "AMD", "BAD!", "amd"]
     update = _update()
-    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    await handlers.cmd_watchlist(update, _context(services, ["moomoo"]))
     text = await _reply_text(update)
-    assert "imported from Webull" in text
+    assert "imported from Moomoo" in text
     assert "Source: Tech (3 tickers)" in text or "Source: Tech" in text
     assert services.store.get_symbols(services.settings.symbols) == ("TSLA", "AMD")
     assert "STRATEGY_SYMBOLS=TSLA,AMD" in text
@@ -441,7 +445,7 @@ async def test_watchlist_webull_single_list_imports():
 
 
 @pytest.mark.asyncio
-async def test_watchlist_webull_multiple_lists_prompt_then_name_selection():
+async def test_watchlist_moomoo_multiple_lists_prompt_then_name_selection():
     services = _services()
     lists = [
         {"watchlist_id": "w1", "name": "Tech"},
@@ -451,57 +455,57 @@ async def test_watchlist_webull_multiple_lists_prompt_then_name_selection():
     services.client.watchlist_symbols = lambda wl_id: ["MSFT"] if wl_id == "w2" else ["TSLA"]
 
     update = _update()
-    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    await handlers.cmd_watchlist(update, _context(services, ["moomoo"]))
     text = await _reply_text(update)
     assert "pick one" in text
     assert "1. Tech" in text and "2. Blue Chips" in text
 
     update = _update()
-    await handlers.cmd_watchlist(update, _context(services, ["webull", "blue", "chips"]))
-    assert "imported from Webull" in await _reply_text(update)
+    await handlers.cmd_watchlist(update, _context(services, ["moomoo", "blue", "chips"]))
+    assert "imported from Moomoo" in await _reply_text(update)
     assert services.store.get_symbols(services.settings.symbols) == ("MSFT",)
 
 
 @pytest.mark.asyncio
-async def test_watchlist_webull_api_error_and_empty():
+async def test_watchlist_moomoo_api_error_and_empty():
     services = _services()
 
     def boom():
-        raise RuntimeError("sandbox 403")
+        raise RuntimeError("simulated 403")
 
     services.client.list_watchlists = boom
     update = _update()
-    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    await handlers.cmd_watchlist(update, _context(services, ["moomoo"]))
     text = await _reply_text(update)
-    assert "Could not list your Webull watchlists" in text
-    assert "sandbox 403" in text
+    assert "Could not list your Moomoo watchlists" in text
+    assert "simulated 403" in text
     assert "Set your list manually instead" in text
 
     services.client.list_watchlists = lambda: []
     update = _update()
-    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
-    assert "No Webull watchlists found" in await _reply_text(update)
+    await handlers.cmd_watchlist(update, _context(services, ["moomoo"]))
+    assert "No Moomoo watchlists found" in await _reply_text(update)
 
 
 @pytest.mark.asyncio
-async def test_watchlist_webull_respects_cap_with_warning():
+async def test_watchlist_moomoo_respects_cap_with_warning():
     services = _services()
     many = [a + b for a in "ABCDEFGH" for b in "ABCDEFGH"]  # 64 valid tickers
     services.client.list_watchlists = lambda: [{"watchlist_id": "w1", "name": "Big"}]
     services.client.watchlist_symbols = lambda wl_id: many[:25]
     update = _update()
-    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    await handlers.cmd_watchlist(update, _context(services, ["moomoo"]))
     text = await _reply_text(update)
     assert "first 20 of 25 imported" in text
     assert len(services.store.get_symbols(services.settings.symbols)) == 20
 
 
 @pytest.mark.asyncio
-async def test_watchlist_webull_denied_for_non_owner():
+async def test_watchlist_moomoo_denied_for_non_owner():
     services = _services()
     services.client.list_watchlists = lambda: [{"watchlist_id": "w1", "name": "Tech"}]
     update = _update(uid=999)
-    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    await handlers.cmd_watchlist(update, _context(services, ["moomoo"]))
     assert (await _reply_text(update)) == "Not authorized."
 
 
@@ -617,8 +621,8 @@ async def test_watchlist_view_shows_autosync_on():
 
 
 @pytest.mark.asyncio
-async def test_watchlist_instruments_invalid_symbol_gets_actionable_hint():
-    """UAT can't resolve non-US instruments (INVALID_SYMBOL) → two clear options."""
+async def test_watchlist_instruments_error_gets_actionable_hint():
+    """A failed instrument lookup keeps the universe unchanged and gives options."""
     services = _services()
     services.client.list_watchlists = lambda: [{"watchlist_id": "w1", "name": "MY Favs"}]
 
@@ -630,12 +634,12 @@ async def test_watchlist_instruments_invalid_symbol_gets_actionable_hint():
 
     services.client.watchlist_symbols = boom
     update = _update()
-    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    await handlers.cmd_watchlist(update, _context(services, ["moomoo"]))
     text = await _reply_text(update)
     assert "Watchlist import failed" in text
     assert "INVALID_SYMBOL" in text
-    assert "US sandbox data can't resolve" in text
-    assert "US-only watchlist" in text
+    assert "Moomoo US paper quotes cannot resolve" in text
+    assert "US-stock/ETF-only watchlist" in text
     assert "/watchlist AAPL MSFT TSLA" in text
     # universe must remain untouched on failure
     assert services.store.get_symbols(services.settings.symbols) == (
@@ -653,11 +657,11 @@ async def test_watchlist_generic_instruments_error_still_gives_options():
 
     services.client.watchlist_symbols = boom
     update = _update()
-    await handlers.cmd_watchlist(update, _context(services, ["webull"]))
+    await handlers.cmd_watchlist(update, _context(services, ["moomoo"]))
     text = await _reply_text(update)
     assert "Watchlist import failed" in text
     assert "connection reset" in text
-    assert "couldn't read that watchlist" in text
+    assert "Moomoo US paper quotes cannot resolve" in text
     assert "set it manually" in text
 
 
@@ -929,7 +933,7 @@ async def test_accounts_command_lists_and_marks_current():
     assert "equity unavailable" in text           # failure surfaced, not hidden
     assert "`unexpected account`" in text         # backticked: Markdown-safe
     assert "likely your app's" in text           # auto-hint (only holder)
-    assert "WEBULL_ACCOUNT_ID=acct-2" in text    # ready-to-copy pin
+    assert "MOOMOO_ACCOUNT_ID=acct-2" in text    # ready-to-copy pin
     assert text.index("acct-1") < text.index("acct-2")
 
 
@@ -944,7 +948,7 @@ async def test_accounts_command_owner_only():
 @pytest.mark.asyncio
 async def test_accounts_hint_when_no_account_holds_positions():
     """All five fresh (the actual Dec-24 state): the listing must say the
-    app is likely on a different Webull user instead of hinting a pin."""
+    app is likely on a different Moomoo user instead of hinting a pin."""
     services = _services()
     services.client.list_accounts = lambda: [
         {"accountId": "acct-1", "equity": 1_000_000.0,
@@ -957,7 +961,7 @@ async def test_accounts_hint_when_no_account_holds_positions():
     await handlers.cmd_accounts(update, _context(services))
     text = await _reply_text(update)
     assert "None of these accounts holds ANY position" in text
-    assert "different Webull user" in text
+    assert "different Moomoo user" in text
     assert "likely your app's" not in text
 
 

@@ -39,12 +39,9 @@ def main() -> int:
         log.error("configuration error: %s", exc)
         return 1
 
-    # Keep legacy Webull SDK artifacts inside the git-ignored data dir.  The
-    # Moomoo path uses OAuth bearer tokens and does not create SDK cache files.
+    # Keep the SQLite database in its configured, git-ignored data directory.
     data_dir = Path(settings.db_path).resolve().parent
     data_dir.mkdir(parents=True, exist_ok=True)
-    if settings.trade_provider == "webull":
-        os.environ.setdefault("WEBULL_OPENAPI_TOKEN_DIR", str(data_dir / "tokens"))
 
     try:
         client = create_paper_client(settings)
@@ -57,15 +54,15 @@ def main() -> int:
     executor = TradingExecutor(settings, client, store)
     store.log_event(
         "boot",
-        f"provider={settings.trade_provider} region={settings.region} "
-        f"paper_only=true host={settings.sandbox_host or settings.moomoo_base_url}",
+        f"provider={settings.trade_provider} market=US "
+        f"paper_only=true host={settings.moomoo_base_url}",
     )
 
     start_health_server(
         settings.port,
         status_fn=lambda: (
             f"mode=PAPER provider={settings.trade_provider} "
-            f"region={settings.region} killed={'1' if store.killed else '0'}"
+            f"market=US killed={'1' if store.killed else '0'}"
         ),
     )
     # Ping our own public /health every 10 min so Render never spins the
@@ -145,10 +142,9 @@ def main() -> int:
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ai.text_message))
 
     log.info(
-        "starting paper-trading bot (provider=%s region=%s host=%s, symbols=%s)",
+        "starting paper-trading bot (provider=%s host=%s, symbols=%s)",
         settings.trade_provider,
-        settings.region,
-        settings.sandbox_host or settings.moomoo_base_url,
+        settings.moomoo_base_url,
         ",".join(store.get_symbols(settings.symbols)),
     )
     application.run_polling(allowed_updates=["message"])
@@ -226,11 +222,7 @@ def _make_post_init(executor: TradingExecutor, settings, store: Store):
             state = "Trading is HALTED — send /resume to arm."
         else:
             state = "Trading is ARMED — signals evaluate during market hours."
-        mode = (
-            "MOOMOO SIMULATED US"
-            if settings.trade_provider == "moomoo"
-            else f"SANDBOX {settings.region}"
-        )
+        mode = "MOOMOO SIMULATED US"
         try:
             await application.bot.send_message(
                 chat_id=settings.owner_id,
