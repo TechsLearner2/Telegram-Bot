@@ -37,10 +37,8 @@ def _services(**overrides):
     base = dict(
         telegram_token="t",
         owner_id=OWNER,
-        webull_app_key="k",
-        webull_app_secret="s",
-        region="us",
-        sandbox_host="api.sandbox.webull.com",
+        trade_provider="moomoo",
+        moomoo_access_token="token-test",
         ai_key="sk-test",
     )
     base.update(overrides)

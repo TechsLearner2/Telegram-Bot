@@ -1,32 +1,26 @@
 import pytest
 
-from tradebot.config import SANDBOX_HOSTS, load_settings
+from tradebot.config import load_settings
 
 
 def _env(**overrides) -> dict[str, str]:
     env = {
         "TELEGRAM_BOT_TOKEN": "123:TEST",
         "TRADE_OWNER_ID": "7",
-        "WEBULL_APP_KEY": "k",
-        "WEBULL_APP_SECRET": "s",
+        "MOOMOO_ACCESS_TOKEN": "token-test",
     }
     env.update(overrides)
     return env
 
 
-def test_minimal_env_loads_with_sandbox_defaults():
+def test_minimal_env_loads_with_moomoo_defaults():
     settings = load_settings(_env())
-    assert settings.environment == "sandbox"
-    assert settings.region == "my"
-    assert settings.sandbox_host == SANDBOX_HOSTS["my"]
-    assert "uat" in settings.sandbox_host or "sandbox" in settings.sandbox_host
+    assert settings.trade_provider == "moomoo"
+    assert settings.moomoo_market_prefix == "US"
+    assert settings.moomoo_market_id == 100
     assert settings.symbols == ("AAPL", "MSFT", "NVDA")
     assert settings.fast < settings.slow
-
-
-def test_us_region_resolves_sandbox_host():
-    settings = load_settings(_env(WEBULL_REGION="us"))
-    assert settings.sandbox_host == "api.sandbox.webull.com"
+    assert settings.max_universe == 20
 
 
 def test_missing_token_refused():
@@ -39,20 +33,9 @@ def test_missing_owner_refused():
         load_settings(_env(TRADE_OWNER_ID="0"))
 
 
-def test_missing_webull_keys_refused():
-    with pytest.raises(ValueError, match="WEBULL_APP_KEY"):
-        load_settings(_env(WEBULL_APP_KEY="", WEBULL_APP_SECRET=""))
-
-
-@pytest.mark.parametrize("value", ["production", "prod", "live"])
-def test_production_environment_refused(value):
-    with pytest.raises(ValueError, match="sandbox"):
-        load_settings(_env(WEBULL_ENVIRONMENT=value))
-
-
-def test_unknown_region_refused():
-    with pytest.raises(ValueError, match="sandbox host"):
-        load_settings(_env(WEBULL_REGION="mars"))
+def test_non_moomoo_provider_refused():
+    with pytest.raises(ValueError, match="TRADE_PROVIDER"):
+        load_settings(_env(TRADE_PROVIDER="other"))
 
 
 def test_bad_sma_params_refused():
@@ -81,9 +64,9 @@ def test_risk_pack_env_values():
 
 def test_risk_pack_env_defaults():
     settings = load_settings(_env())
-    assert settings.risk_per_trade_pct == 0.0   # fixed-$ mode by default
+    assert settings.risk_per_trade_pct == 0.0
     assert settings.daily_loss_pct == 0.0
-    assert settings.stop_loss_pct == 2.0        # stop-loss ON by default
+    assert settings.stop_loss_pct == 2.0
 
 
 def test_max_universe_env():
@@ -102,10 +85,9 @@ def test_render_sync_env_parsing():
 
 def test_strategy_env_parsing():
     settings = load_settings(_env())
-    assert settings.strategy == "ema_pullback"                 # default (EMA 9/21)
+    assert settings.strategy == "ema_pullback"
     settings = load_settings(_env(STRATEGY="EMA921"))
-    assert settings.strategy == "ema921"                       # lowercased raw
-    # legacy values pass through config raw; resolve_strategy normalizes them
+    assert settings.strategy == "ema921"
     settings = load_settings(_env(STRATEGY="sma_cross"))
     assert settings.strategy == "sma_cross"
 
@@ -114,11 +96,9 @@ def test_research_toggles_default_on_and_env_off():
     settings = load_settings(_env())
     assert settings.briefing is True
     assert settings.autoresearch is True
-
     off = load_settings(_env(BRIEFING="0", AUTORESEARCH="0"))
     assert off.briefing is False
     assert off.autoresearch is False
-
     on = load_settings(_env(BRIEFING="1", AUTORESEARCH="1"))
     assert on.briefing is True
     assert on.autoresearch is True
@@ -132,7 +112,6 @@ def test_readiness_gate_thresholds_default_and_env():
     assert settings.ready_min_profit_factor == 1.1
     assert settings.ready_max_dd_pct == 10.0
     assert settings.ready_min_days == 14
-
     tuned = load_settings(
         _env(
             READY_MIN_TRADES="5",
@@ -147,37 +126,13 @@ def test_readiness_gate_thresholds_default_and_env():
     assert tuned.ready_min_days == 7
 
 
-def _moomoo_env(**overrides):
-    env = {
-        "TELEGRAM_BOT_TOKEN": "123:TEST",
-        "TRADE_OWNER_ID": "7",
-        "MOOMOO_ACCESS_TOKEN": "token-test",
-    }
-    env.update(overrides)
-    return env
-
-
-def test_moomoo_is_default_for_new_environment():
-    settings = load_settings(_moomoo_env())
-    assert settings.trade_provider == "moomoo"
-    assert settings.region == "us"
-    assert settings.sandbox_host == ""
-    assert settings.moomoo_market_prefix == "US"
-    assert settings.moomoo_market_id == 100
-    assert settings.max_universe == 20
-
-
-def test_explicit_moomoo_wins_over_legacy_webull_variables():
-    settings = load_settings(
-        _moomoo_env(TRADE_PROVIDER="moomoo", WEBULL_APP_KEY="old", WEBULL_APP_SECRET="old")
-    )
-    assert settings.trade_provider == "moomoo"
-    assert settings.webull_account_id == ""
-
-
 def test_moomoo_refresh_token_can_be_used_without_access_token():
     settings = load_settings(
-        _moomoo_env(MOOMOO_ACCESS_TOKEN="", MOOMOO_REFRESH_TOKEN="refresh", MOOMOO_CLIENT_ID="client")
+        _env(
+            MOOMOO_ACCESS_TOKEN="",
+            MOOMOO_REFRESH_TOKEN="refresh",
+            MOOMOO_CLIENT_ID="client",
+        )
     )
     assert settings.moomoo_refresh_token == "refresh"
     assert settings.moomoo_client_id == "client"
@@ -185,20 +140,25 @@ def test_moomoo_refresh_token_can_be_used_without_access_token():
 
 def test_moomoo_requires_oauth_credential():
     with pytest.raises(ValueError, match="MOOMOO_ACCESS_TOKEN"):
-        load_settings(_moomoo_env(MOOMOO_ACCESS_TOKEN=""))
+        load_settings(_env(MOOMOO_ACCESS_TOKEN=""))
     with pytest.raises(ValueError, match="MOOMOO_CLIENT_ID"):
-        load_settings(_moomoo_env(MOOMOO_ACCESS_TOKEN="", MOOMOO_REFRESH_TOKEN="refresh"))
+        load_settings(_env(MOOMOO_ACCESS_TOKEN="", MOOMOO_REFRESH_TOKEN="refresh"))
+
+
+def test_moomoo_account_pin_is_loaded():
+    settings = load_settings(_env(MOOMOO_ACCOUNT_ID=" 9223372036854775807 "))
+    assert settings.moomoo_account_id == "9223372036854775807"
 
 
 def test_moomoo_rejects_malaysia_and_ambiguous_symbols():
     with pytest.raises(ValueError, match="US stocks/ETFs only"):
-        load_settings(_moomoo_env(MOOMOO_MARKET_PREFIX="BMS", MOOMOO_MARKET_ID="999"))
+        load_settings(_env(MOOMOO_MARKET_PREFIX="BMS", MOOMOO_MARKET_ID="999"))
     with pytest.raises(ValueError, match="ambiguous"):
-        load_settings(_moomoo_env(STRATEGY_SYMBOLS="1155"))
+        load_settings(_env(STRATEGY_SYMBOLS="1155"))
     with pytest.raises(ValueError, match="non-US"):
-        load_settings(_moomoo_env(STRATEGY_SYMBOLS="BMS.1155"))
+        load_settings(_env(STRATEGY_SYMBOLS="BMS.1155"))
 
 
 def test_moomoo_rejects_non_official_host():
     with pytest.raises(ValueError, match="official"):
-        load_settings(_moomoo_env(MOOMOO_BASE_URL="https://example.com"))
+        load_settings(_env(MOOMOO_BASE_URL="https://example.com"))

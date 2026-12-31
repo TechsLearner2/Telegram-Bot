@@ -277,7 +277,7 @@ def test_response_helpers_distinguish_ret_code_and_symbol_code():
     assert not body_ok({"ret_code": -5}, provider="moomoo")
     assert body_ok({"code": "US.AAPL"}, provider="moomoo")
     assert not body_ok({"error": {"message": "bad"}}, provider="moomoo")
-    assert not body_ok({"code": "bad"}, provider="webull")
+    assert not body_ok({"errcode": -1, "errmsg": "bad"}, provider="moomoo")
 
 
 def test_parse_bars_rejects_malformed_envelope_without_fake_data():
@@ -364,7 +364,7 @@ def test_non_us_and_ambiguous_symbols_cannot_become_us_orders():
         build_order("AAPL", "BUY", 1, float("nan"), provider="moomoo")
 
 
-def test_dotted_us_symbols_and_provider_specific_cancel_ids_are_preserved():
+def test_dotted_us_symbols_and_server_cancel_ids_are_preserved():
     def handler(method, url, **kwargs):
         path = urlparse(url).path
         if path.endswith("/accounts"):
@@ -378,9 +378,7 @@ def test_dotted_us_symbols_and_provider_specific_cancel_ids_are_preserved():
     assert cancellation_id(
         {"order_id": "server", "client_order_id": "local"}, provider="moomoo"
     ) == "server"
-    assert cancellation_id(
-        {"orderId": "server", "clientOrderOrderId": "client"}, provider="webull"
-    ) == "client"
+    assert cancellation_id({"client_order_id": "local"}, provider="moomoo") == ""
 
 
 def test_mixed_watchlist_is_not_silently_imported_as_us():

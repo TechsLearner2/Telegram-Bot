@@ -211,7 +211,7 @@ def build_report(services) -> str:
         )
     else:
         lines.append(f"✅ AI_MODEL={settings.ai_model}")
-    lines.append("✅ Build is sandbox-only — production endpoints are hard-blocked")
+    lines.append("✅ Build is simulated-only — live trading is not enabled")
     lines.append("⬜ Confirm your live account is funded and ready (owner)")
     lines.append("⬜ Freeze the strategy — no rule changes during live verification")
 

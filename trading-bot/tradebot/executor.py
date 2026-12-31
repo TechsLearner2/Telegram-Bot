@@ -41,8 +41,8 @@ AUTORESEARCH_MOVE_PCT = 3.0
 ENTRY_REBUY_COOLDOWN = 900.0
 
 # Frozen-feed guard: a bar older than this while the market is open means
-# the data feed stopped updating (sandbox froze at Dec-10 prices while the
-# app showed live ones) — signals computed on it are wrong, so every order
+# the data feed stopped updating (the feed froze while the app showed live
+# prices) — signals computed on it are wrong, so every order
 # action for that symbol freezes too. Epoch-less fixtures skip the check.
 STALE_BAR_SECONDS = 3 * 3600
 
@@ -50,10 +50,9 @@ STALE_BAR_SECONDS = 3 * 3600
 def _bar_epoch(raw) -> float:
     """Bar `time` → epoch seconds. NEVER raises.
 
-    Legacy Webull bars carry ISO strings such as
-    '2026-12-09T17:30:00.000+0000'; Moomoo supplies Unix milliseconds and
-    fixtures may carry ints.  A broken value degrades to 0.0 (fallback path),
-    never killing the trading loop.
+    Bars may carry ISO strings such as
+    '2026-12-09T17:30:00.000+0000', Moomoo Unix milliseconds, or fixture ints.
+    A broken value degrades to 0.0 (fallback path), never killing the loop.
     """
     if isinstance(raw, bool):
         return 0.0
@@ -143,7 +142,7 @@ class TradingExecutor:
         self._stop.set()
 
     async def run(self) -> None:
-        logger.info("executor loop started (sandbox, poll=%ss)", self.settings.poll_seconds)
+        logger.info("executor loop started (simulated, poll=%ss)", self.settings.poll_seconds)
         while not self._stop.is_set():
             try:
                 await self.cycle()
@@ -210,14 +209,12 @@ class TradingExecutor:
                 )
                 cancelled = 0
                 for order in open_orders:
-                    client_order_id = cancellation_id(
-                        order, provider=getattr(self.client, "provider", "webull")
-                    )
-                    if not client_order_id:
+                    order_id = cancellation_id(order)
+                    if not order_id:
                         continue
                     try:
                         ok, _ = await loop.run_in_executor(
-                            None, self.client.cancel, str(client_order_id)
+                            None, self.client.cancel, str(order_id)
                         )
                         if ok:
                             cancelled += 1
@@ -417,7 +414,6 @@ class TradingExecutor:
             qty,
             price,
             order_type=order_type,
-            provider=getattr(self.client, "provider", "webull"),
             market_prefix=getattr(self.settings, "moomoo_market_prefix", "US"),
         )
         client_order_id = orders[0]["client_order_id"]
@@ -431,9 +427,10 @@ class TradingExecutor:
         if not preview_ok:
             self.store.log_order(client_order_id, symbol, side, qty, price, "preview_rejected", str(preview_body)[:300])
             self.store.log_event("preview_rejected", f"{side} {symbol} x{qty}: {str(preview_body)[:200]}")
-            if isinstance(preview_body, dict) and not _body_ok(preview_body, provider=getattr(self.client, "provider", "webull")):
-                # HTTP 200 with code!=0: the API deliberately rejected it —
-                # tell the owner (throttled). Transient failures stay log-only.
+            if isinstance(preview_body, dict) and not _body_ok(preview_body):
+                # HTTP 200 with a Moomoo business error: the API deliberately
+                # rejected it — tell the owner (throttled). Transient failures
+                # stay log-only.
                 reason = rejection_reason(preview_body)
                 await self._notice_rejection(
                     symbol,
@@ -464,9 +461,9 @@ class TradingExecutor:
                 await self._notify(
                     f"🔔 PAPER TRADE: {side} {symbol} x{qty} @ {price:,.2f} — submitted"
                 )
-        elif isinstance(place_body, dict) and not _body_ok(place_body, provider=getattr(self.client, "provider", "webull")):
-            # HTTP 200 with code!=0 = deliberate rejection → owner DM
-            # (throttled). HTTP-level failures stay log-only, no spam.
+        elif isinstance(place_body, dict) and not _body_ok(place_body):
+            # HTTP 200 with a Moomoo business error = deliberate rejection →
+            # owner DM (throttled). HTTP-level failures stay log-only, no spam.
             reason = rejection_reason(place_body)
             await self._notice_rejection(
                 symbol,

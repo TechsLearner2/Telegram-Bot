@@ -67,10 +67,8 @@ def _settings(**overrides) -> Settings:
     base = dict(
         telegram_token="t",
         owner_id=7,
-        webull_app_key="k",
-        webull_app_secret="s",
-        region="us",
-        sandbox_host="api.sandbox.webull.com",
+        trade_provider="moomoo",
+        moomoo_access_token="token-test",
         fast=2,
         slow=3,
         symbols=("AAPL",),
@@ -129,7 +127,7 @@ async def test_buy_flow_previews_then_places_and_logs():
     assert len(client.placed) == 1, "exactly one order placed"
     order = client.placed[0][0]
     assert order["side"] == "BUY"
-    assert order["symbol"] == "AAPL"
+    assert order["symbol"] == "US.AAPL"
     assert order["quantity"] == "9"           # 1000 notional / 102 price
     assert order["order_type"] == "LIMIT"
 
@@ -209,7 +207,7 @@ async def test_cycle_trades_runtime_symbol_universe():
     summary = await ex.cycle()
     assert summary["market_open"] is True
     assert client.placed, "BUY signal on the active universe symbol must submit"
-    assert client.placed[0][0]["symbol"] == "MSFT"
+    assert client.placed[0][0]["symbol"] == "US.MSFT"
 
 
 @pytest.mark.asyncio
@@ -631,7 +629,7 @@ async def test_pending_symbols_recognise_ticker_symbol_alias():
 
 @pytest.mark.asyncio
 async def test_stale_feed_blocks_orders_and_notifies_once_per_day():
-    """The live incident: sandbox bars froze at Dec-10 prices while the
+    """The stale-feed incident: the data feed froze at Dec-10 prices while the
     app showed live ones — the bot kept submitting LIMITs at 127.02."""
     store = Store(":memory:")
     client = FakeClient(closes=BUY_SERIES)

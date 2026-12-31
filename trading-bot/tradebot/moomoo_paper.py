@@ -731,7 +731,7 @@ class MoomooPaperClient:
     def preview(self, orders: list[dict[str, Any]]) -> tuple[bool, Any]:
         """Run Moomoo's quantity preflight; this is not a full order preview.
 
-        Moomoo's simulated API has no Webull-style preview endpoint.  The
+        Moomoo's simulated API has no full order-preview endpoint.  The
         executor therefore gets a real max-buy/sell check before placement,
         while final business validation remains the place-order response.
         """

@@ -60,10 +60,8 @@ def _services(**overrides):
     base = dict(
         telegram_token="t",
         owner_id=OWNER,
-        webull_app_key="k",
-        webull_app_secret="s",
-        region="us",
-        sandbox_host="api.sandbox.webull.com",
+        trade_provider="moomoo",
+        moomoo_access_token="token-test",
     )
     base.update(overrides)
     return SimpleNamespace(
@@ -105,7 +103,7 @@ async def test_unconfigured_replies_not_configured_without_any_work(monkeypatch)
 @pytest.mark.asyncio
 async def test_success_forwards_answer_and_live_state(monkeypatch):
     services = _services(ai_key="sk-test")
-    services.store.log_event("boot", "sandbox region=us")
+    services.store.log_event("boot", "provider=moomoo market=US")
     captured = {}
 
     async def fake_ask(services_arg, question, state_block, **kwargs):
